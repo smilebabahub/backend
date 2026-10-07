@@ -171,6 +171,9 @@ const userSchema = new Schema(
     state: { type: String, default: "" }, // region (GH) or state (NG)
     country: { type: String, default: "Ghana" },
     currency: { type: String, default: "GHS" },
+    // true once the user picks a country themselves (Location screen / top-bar
+    // switch). From then on their choice beats IP / Cloudflare detection.
+    countryLocked: { type: Boolean, default: false },
 
     // ── Store identity ─────────────────────────────────────────────────────────
     storeName: { type: String, default: "" },

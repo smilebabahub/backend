@@ -7,6 +7,7 @@ import nodemailer from "nodemailer";
 import {
   sendRegistrationEmails,
   sendPasswordResetEmail,
+  sendPasswordChangedEmail,
 } from "../lib/emailService.js";
 import { validateEmail } from "../lib/validateEmail.js";
 import { blacklistToken } from "../lib/redis.js";
@@ -104,14 +105,14 @@ const ADMIN_EMAILS = new Set(
 const isAdminEmail = (email = "") => ADMIN_EMAILS.has(email.toLowerCase());
 
 /**
- * Ten minutes.
+ * Thirty minutes.
  *
- * Long enough for someone to find the email, short enough that a link
- * left in an inbox isn't a standing key to the account. If you change
- * it, change the copy on the reset pages too — they currently say an
- * hour, which is a promise the code doesn't keep.
+ * Ten was too short once real email delivery delays are counted, and the
+ * pages promised an hour, so links "expired" before people clicked them.
+ * If you change this, change the copy on the app + web reset pages too
+ * (search for "30 minutes").
  */
-const RESET_WINDOW_MS = 10 * 60 * 1000;
+const RESET_WINDOW_MS = 30 * 60 * 1000;
  
 const SITE = (
   process.env.NEXT_PUBLIC_APP_URL ??
@@ -123,13 +124,27 @@ const SITE = (
 // liveCountry: pass the country resolved from cf-ipcountry on this request.
 //   This ensures logged-in Nigerian users always get NGN even if their DB
 //   loginHistory stored "Ghana" during a previous bad geo detection.
-const serializeUser = (user, liveCountry) => {
+export const serializeUser = (user, liveCountry, force = false) => {
   const obj = user.toObject ? user.toObject() : user;
   const lastLogin = obj.loginHistory?.[obj.loginHistory.length - 1];
   const admin = isAdminEmail(obj.email);
 
-  // Country priority: explicit override > live request > DB stored > fallback
-  const rawCountry = liveCountry ?? lastLogin?.country ?? obj.country ?? "";
+  // Country priority:
+  //   forced (admin view switch) > user's own choice > live request
+  //   > last login > DB stored > fallback
+  // The user's choice used to be ignored entirely — the IP country always
+  // won, so the in-app country switch reverted on the next /me.
+  const chosen =
+    obj.countryLocked && ["Ghana", "Nigeria"].includes(obj.country)
+      ? obj.country
+      : null;
+  const rawCountry =
+    (force ? liveCountry : null) ??
+    chosen ??
+    liveCountry ??
+    lastLogin?.country ??
+    obj.country ??
+    "";
   const country = rawCountry.toLowerCase().includes("nigeria")
     ? "Nigeria"
     : rawCountry.toLowerCase().includes("ghana")
@@ -260,6 +275,11 @@ const getLocationFromIP = async (ip) => {
 //   4. "Ghana" default
 // This is async because of the IP fallback.
 async function resolveCountryForUser(req, user) {
+  // 0. The user picked a country themselves — respect it, skip detection
+  if (user?.countryLocked && ["Ghana", "Nigeria"].includes(user.country)) {
+    return user.country;
+  }
+
   // 1. Cloudflare header — instant, zero cost
   const cf = resolveCountryFromCF(req);
   if (cf.detected) return cf.country;
@@ -599,13 +619,20 @@ export const forgotPassword = async (req, res) => {
       username: user.username,
       resetUrl,
       expiresInMinutes: RESET_WINDOW_MS / 60_000,
-    }).catch((err) => {
-      // Worth shouting about. The token is saved, so the person is
-      // waiting for an email that isn't coming.
-      console.error(
-        `[forgot-password] EMAIL FAILED for ${user.email}: ${err.message}`,
+    })
+      .then((r) => {
+        // Worth shouting about. The token is saved, so the person is
+        // waiting for an email that isn't coming.
+        if (!r?.ok) {
+          console.error(
+            `[forgot-password] EMAIL NOT DELIVERED to ${user.email} ` +
+              `(provider=${r?.provider ?? "none"}): ${r?.error ?? "unknown"}`,
+          );
+        }
+      })
+      .catch((err) =>
+        console.error(`[forgot-password] EMAIL CRASHED for ${user.email}: ${err.message}`),
       );
-    });
   } catch (err) {
     console.error("[forgotPassword]", err);
  
@@ -677,7 +704,7 @@ export const resetPassword = async (req, res) => {
  
     // Tell them it happened. If it wasn't them, this is how they find
     // out in time to do something about it.
-    sendPasswordChangedEmail?.({
+    sendPasswordChangedEmail({
       email: user.email,
       username: user.username,
       at: new Date(),
@@ -817,7 +844,7 @@ export const adminSwitchCountry = async (req, res) => {
     }
 
     res.status(200).json({
-      user: serializeUser(user, country),
+      user: serializeUser(user, country, true),
       adminViewCountry: country,
     });
   } catch (error) {
@@ -913,6 +940,20 @@ export const updateProfile = async (req, res) => {
     Object.keys(allowed).forEach((k) => {
       if (allowed[k] === undefined) delete allowed[k];
     });
+
+    // Country switch (app Location screen / top bar, web country picker).
+    // Was silently dropped before. Currency is derived server-side so a
+    // client can't pair Nigeria with GHS.
+    if (req.body.country !== undefined) {
+      if (!["Ghana", "Nigeria"].includes(req.body.country)) {
+        return res
+          .status(400)
+          .json({ message: "Country must be 'Ghana' or 'Nigeria'" });
+      }
+      allowed.country = req.body.country;
+      allowed.currency = getCurrencyFromCountry(req.body.country).currency;
+      allowed.countryLocked = true;
+    }
 
     const user = await User.findByIdAndUpdate(
       userId,

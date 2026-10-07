@@ -15,6 +15,7 @@ import {
 } from "../utils/generateTokens.js";
 import { sendRegistrationEmails } from "../lib/emailService.js";
 import { logError } from "../lib/errorLog.js";
+import { serializeUser } from "./authController.js";
 
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
@@ -32,20 +33,9 @@ const cookieOptions = () => {
   };
 };
 
-// Minimal user serializer for OAuth logins
-const serializeUser = (user) => ({
-  _id: String(user._id),
-  username: user.username ?? "",
-  email: user.email ?? "",
-  role: user.role ?? "guest",
-  country: user.country ?? "Ghana",
-  currency: user.currency ?? "GHS",
-  isSubscribed: user.isSubscribed ?? false,
-  subscription: user.subscription ?? null,
-  phone: user.phone ?? "",
-  authProvider: user.authProvider ?? "google",
-  oauth: user.oauth ?? {},
-});
+// Uses the SAME serializer as email/password login. The old minimal one
+// returned a different user shape (no profilePicture, symbol, store fields…)
+// so Google/Facebook users looked half-empty until the next /me.
 
 // Best-effort country detection for OAuth users
 async function resolveCountryForUser(req) {
@@ -165,7 +155,7 @@ async function loginOrCreateOAuthUser({
     return res.status(200).json({
       message: "Login successful",
       accessToken,
-      user: { ...serializeUser(user), country: liveCountry },
+      user: serializeUser(user, liveCountry),
       isNewUser:
         !user.createdAt ||
         Date.now() - new Date(user.createdAt).getTime() < 5000,

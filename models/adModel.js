@@ -220,9 +220,32 @@ adSchema.virtual("isExpired").get(function () {
 });
 
 adSchema.virtual("coverImage").get(function () {
-  if (!this.images?.length) return null;
-  return this.images.find((img) => img.isCover)?.url ?? this.images[0]?.url ?? null;
+  return coverOf(this.images);
 });
+
+// ── coverImage on .lean() results ──────────────────────────────────────────
+// Virtuals don't run on .lean(), so every lean query (search, saved, vendor
+// store, populated ads on orders/bookings…) used to ship ads WITHOUT
+// coverImage. Clients then fell back to images[0] — an object {url,…} — and
+// rendered a blank image. This hook fills it in for lean find/findOne,
+// including populate queries. Aggregates still need coverOf() by hand.
+export function coverOf(images) {
+  if (!Array.isArray(images) || !images.length) return null;
+  const pick = (i) => (typeof i === "string" ? i : i?.url ?? null);
+  const flagged = images.find((i) => i && typeof i === "object" && i.isCover);
+  return pick(flagged) ?? images.map(pick).find(Boolean) ?? null;
+}
+
+function attachCover(res) {
+  if (!this?._mongooseOptions?.lean || !res) return;
+  const docs = Array.isArray(res) ? res : [res];
+  for (const d of docs) {
+    if (d && typeof d === "object" && "images" in d && d.coverImage == null) {
+      d.coverImage = coverOf(d.images);
+    }
+  }
+}
+adSchema.post(["find", "findOne", "findOneAndUpdate"], attachCover);
 
 adSchema.virtual("daysLeft").get(function () {
   if (!this.expiresAt) return null;

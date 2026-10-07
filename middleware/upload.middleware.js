@@ -23,7 +23,6 @@ export const upload = multer({
 
 
 export const processImages = async (req, res, next) => {
-  console.log("FILES RECEIVED:", req.files);
 
   if (!req.files || req.files.length === 0) return next();
 

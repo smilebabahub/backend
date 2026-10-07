@@ -13,61 +13,16 @@
 //   EMAIL_FROM     e.g. "SmileBabaHub <hello@smilebabahub.com>"
 //   FRONTEND_URL   e.g. https://smilebabahub.com (used in email CTAs)
 
-import nodemailer from "nodemailer";
+import { deliver } from "../lib/mailer.js";
 
 const FRONTEND_URL = process.env.FRONTEND_URL || "https://smilebabahub.com";
-const EMAIL_FROM =
-  process.env.EMAIL_FROM || "SmileBabaHub <hello@smilebabahub.com>";
-
-// ─── Transporter singleton ────────────────────────────────────────────
-let _transporter = null;
-let _configured = null;
-
-function getTransporter() {
-  if (_configured === false) return null; // already known unconfigured
-  if (_transporter) return _transporter;
-
-  const { SMTP_HOST, SMTP_PORT, EMAIL_USER, EMAIL_PASS } = process.env;
-  if (!SMTP_HOST || !EMAIL_USER || !EMAIL_PASS) {
-    console.warn(
-      "[email] SMTP not configured — emails will be logged but not sent.\n" +
-        "         Set SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS to enable.",
-    );
-    _configured = false;
-    return null;
-  }
-
-  _transporter = nodemailer.createTransport({
-    host: SMTP_HOST,
-    port: Number(SMTP_PORT || 587),
-    secure: String(process.env.SMTP_SECURE || "false") === "true",
-    auth: { user: SMTP_USER, pass: SMTP_PASS },
-  });
-  _configured = true;
-  return _transporter;
-}
 
 // ─── Low-level send ───────────────────────────────────────────────────
+// Delegates to lib/mailer.js. The old version referenced an undefined
+// SMTP_USER and threw a ReferenceError on every send once SMTP_HOST was set.
 export async function sendEmail({ to, subject, html, text }) {
-  const t = getTransporter();
-  if (!t) {
-    console.log(`[email] SKIPPED (unconfigured) → ${to} · ${subject}`);
-    return { skipped: true };
-  }
-  try {
-    const info = await t.sendMail({
-      from: EMAIL_FROM,
-      to,
-      subject,
-      html,
-      text: text ?? stripHtml(html),
-    });
-    console.log(`[email] SENT → ${to} · ${subject} · ${info.messageId}`);
-    return { messageId: info.messageId };
-  } catch (err) {
-    console.error(`[email] FAILED → ${to} · ${subject}:`, err.message);
-    return { error: err.message };
-  }
+  const r = await deliver({ to, subject, html, text });
+  return r.ok ? { messageId: r.id } : { error: r.error };
 }
 
 // ─── Base template (shared header/footer) ─────────────────────────────

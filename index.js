@@ -17,6 +17,7 @@ import mongoose from "mongoose";
 import fs from "fs";
 
 import connectDB from "./config/db.js";
+import { verifyMailer } from "./lib/mailer.js";
 import authRoute from "./routes/authRoute.js";
 import adRoute from "./routes/adRoute.js";
 import productRoute from "./routes/productRoute.js";
@@ -394,6 +395,7 @@ const start = async () => {
     server.listen(PORT, () =>
       console.log(`✓ SmileBaba API + Socket.IO running on port ${PORT}`),
     );
+    verifyMailer(); // logs ✓/✗ for email config — never blocks boot
   } catch (error) {
     console.error("Failed to start server:", error);
     process.exit(1);
