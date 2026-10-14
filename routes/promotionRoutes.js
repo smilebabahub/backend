@@ -1,3 +1,4 @@
+import crypto from "crypto";
 // backend/routes/promotionRoutes.js
 //
 // Public promotion routes. Same as before, PLUS:
@@ -14,7 +15,7 @@ import {
   getPublicStats,
 } from "../services/promotionStats.js";
 import { sendPromotionSubmittedEmail } from "../services/email.js";
-import jwt from "jsonwebtoken";
+import { readAccessToken, verifyAccessToken } from "../lib/authToken.js";
 
 const router = express.Router();
 
@@ -44,7 +45,6 @@ router.get("/stats", async (req, res) => {
   }
 });
 
-
 // ═══════════════════════════════════════════════════════════════════════
 // GET /promote/active   (public)
 //
@@ -58,48 +58,53 @@ router.get("/stats", async (req, res) => {
 //
 // Homepage keeps working — it passes only `limit`.
 // ═══════════════════════════════════════════════════════════════════════
- 
+
 router.get("/active", async (req, res) => {
   try {
-    const page   = Math.max(1, parseInt(req.query.page,  10) || 1);
-    const limit  = Math.min(60, parseInt(req.query.limit, 10) || 12);
-    const skip   = (page - 1) * limit;
- 
-    const status   = req.query.status   || "live";
-    const country  = req.query.country;
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(60, parseInt(req.query.limit, 10) || 12);
+    const skip = (page - 1) * limit;
+
+    const status = req.query.status || "live";
+    const country = req.query.country;
     const category = req.query.category;
-    const tier     = req.query.tier;
-    const search   = req.query.search;
-  
- 
+    const tier = req.query.tier;
+    const search = req.query.search;
+
     const filter = { status };
-    if (country)  filter.country  = country;
+    if (country) filter.country = country;
     if (category) filter.category = category;
-    if (tier)     filter.tier     = tier;
+    if (tier) filter.tier = tier;
     if (search) {
       filter.$or = [
         { businessName: { $regex: search, $options: "i" } },
-        { title:        { $regex: search, $options: "i" } },
-        { description:  { $regex: search, $options: "i" } },
+        { title: { $regex: search, $options: "i" } },
+        { description: { $regex: search, $options: "i" } },
       ];
     }
- 
+
     // Sort: live promotions first by go-live date, then by createdAt
-    const sort = status === "live"
-      ? { liveAt: -1, createdAt: -1 }
-      : { expiresAt: -1, createdAt: -1 };
- 
+    const sort =
+      status === "live"
+        ? { liveAt: -1, createdAt: -1 }
+        : { expiresAt: -1, createdAt: -1 };
+
     const [promotions, total, categories] = await Promise.all([
       Promotion.find(filter)
         .sort(sort)
-        .skip(skip).limit(limit)
-        .select("businessName contactName title description videoUrl coverImage thumbnailUrl category tier country liveAt expiresAt views")
+        .skip(skip)
+        .limit(limit)
+        .select(
+          "businessName contactName title description videoUrl coverImage thumbnailUrl category tier country liveAt expiresAt views",
+        )
         .lean(),
       Promotion.countDocuments(filter),
       // Also return distinct categories currently in play — for filter UI
-      Promotion.distinct("category", { status }).then((arr) => arr.filter(Boolean)),
+      Promotion.distinct("category", { status }).then((arr) =>
+        arr.filter(Boolean),
+      ),
     ]);
- 
+
     res.json({
       promotions,
       categories,
@@ -116,9 +121,6 @@ router.get("/active", async (req, res) => {
   }
 });
 
-
-
-
 // ═══════════════════════════════════════════════════════════════════════
 // GET /promote/admin-stats
 // ═══════════════════════════════════════════════════════════════════════
@@ -134,9 +136,6 @@ router.get("/admin-stats", authenticate, async (req, res) => {
     res.status(500).json({ message: err.message });
   }
 });
-
-
-
 
 // ═══════════════════════════════════════════════════════════════════════
 // GET /promote/my
@@ -156,10 +155,6 @@ router.get("/my", authenticate, async (req, res) => {
     res.status(500).json({ message: err.message });
   }
 });
-
-
-
-
 
 // ═══════════════════════════════════════════════════════════════════════
 // POST /promote/submit   → sends confirmation email
@@ -262,10 +257,6 @@ router.post("/submit", authenticate, async (req, res) => {
   }
 });
 
-
-
-
-
 // ═══════════════════════════════════════════════════════════════════════
 // POST /promote/:id/pay
 // ═══════════════════════════════════════════════════════════════════════
@@ -348,9 +339,6 @@ router.post("/:id/pay", authenticate, async (req, res) => {
   }
 });
 
-
-
-
 // ═══════════════════════════════════════════════════════════════════════
 // POST /promote/verify
 // ═══════════════════════════════════════════════════════════════════════
@@ -408,18 +396,29 @@ router.post("/verify", async (req, res) => {
   }
 });
 
-
-
 // ═══════════════════════════════════════════════════════════════════════
 // POST /promote/webhook
 // ═══════════════════════════════════════════════════════════════════════
 router.post("/webhook", async (req, res) => {
   try {
-    const signature = req.headers["verif-hash"];
-    if (
-      !process.env.FLW_WEBHOOK_HASH ||
-      signature !== process.env.FLW_WEBHOOK_HASH
-    ) {
+    // Accept the hash under any of the names used across the codebase.
+    // Before, only FLW_WEBHOOK_HASH was checked — which isn't set on
+    // Render (everything else uses FLW_WEBHOOK_SECRET*) — so every promo
+    // webhook was 401'd and paid promos never auto-flipped to "paid".
+    const signature = String(req.headers["verif-hash"] ?? "");
+    const secrets = [
+      process.env.FLW_WEBHOOK_HASH,
+      process.env.FLW_WEBHOOK_SECRET,
+      process.env.FLW_WEBHOOK_SECRET_GH,
+      process.env.FLW_WEBHOOK_SECRET_NG,
+      process.env.FLW_WEBHOOK_SECRET_INTL,
+    ].filter(Boolean);
+    const ok = secrets.some((sec) => {
+      const a = Buffer.from(signature);
+      const b = Buffer.from(sec);
+      return a.length === b.length && crypto.timingSafeEqual(a, b);
+    });
+    if (!ok) {
       return res.status(401).json({ message: "Invalid signature" });
     }
     const event = req.body;
@@ -448,8 +447,6 @@ router.post("/webhook", async (req, res) => {
     res.sendStatus(500);
   }
 });
-
-
 
 // ═══════════════════════════════════════════════════════════════════════
 // // GET /promote/:id
@@ -480,11 +477,14 @@ router.get("/:id", async (req, res) => {
     // Try to identify the caller via optional Bearer token
     let callerId = null;
     let callerRole = null;
-    const auth = req.headers.authorization;
-    if (auth?.startsWith("Bearer ")) {
+    // Was verified with JWT_SECRET (tokens are signed with
+    // JWT_ACCESS_SECRET), so owners could never see their own pending
+    // campaign here. Header or cookie, same check as everywhere else.
+    const raw = readAccessToken(req);
+    if (raw) {
       try {
-        const decoded = jwt.verify(auth.slice(7), process.env.JWT_SECRET);
-        callerId = decoded.id ?? decoded._id ?? decoded.userId;
+        const decoded = await verifyAccessToken(raw);
+        callerId = decoded.userId;
         callerRole = decoded.role;
       } catch {
         // Invalid token — fall through to 404

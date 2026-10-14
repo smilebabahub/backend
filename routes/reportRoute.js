@@ -8,6 +8,7 @@ import {
   getAdReports,
   resolveReport,
 } from "../controllers/reportController.js";
+import { requireAdmin } from "../middleware/requireAdmin.js";
 
 const router = express.Router();
 
@@ -17,15 +18,11 @@ const router = express.Router();
 router.post("/", optionalAuth, submitReport);
 
 // Admin
-router.get("/", authMiddleware, getReports);
-router.get("/ad/:adId", authMiddleware, getAdReports);
-router.patch("/:id/resolve", authMiddleware, resolveReport);
+router.get("/", authMiddleware, requireAdmin, getReports);
+router.get("/ad/:adId", authMiddleware, requireAdmin, getAdReports);
+router.patch("/:id/resolve", authMiddleware, requireAdmin, resolveReport);
 
 export default router;
-
-
-
-
 
 // ═══════════════════════════════════════════════════════════════════════
 // HOW AUTO-HIDE BEHAVES

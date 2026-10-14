@@ -8,6 +8,7 @@ import {
   getVendorList,
   suspendVendor,
 } from "../controllers/vendorOnboardingController.js";
+import { requireAdmin } from "../middleware/requireAdmin.js";
 
 const router = express.Router();
 
@@ -16,7 +17,7 @@ router.patch("/step/:step", authenticate, saveStep);
 router.post("/complete", authenticate, completeOnboarding);
 
 // Admin
-router.get("/vendors", authenticate, getVendorList);
-router.patch("/:id/suspend", authenticate, suspendVendor);
+router.get("/vendors", authenticate, requireAdmin, getVendorList);
+router.patch("/:id/suspend", authenticate, requireAdmin, suspendVendor);
 
 export default router;

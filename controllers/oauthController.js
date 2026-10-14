@@ -9,29 +9,11 @@
 import axios from "axios";
 import { OAuth2Client } from "google-auth-library";
 import User from "../models/user.js";
-import {
-  generateAccessToken,
-  generateRefreshToken,
-} from "../utils/generateTokens.js";
 import { sendRegistrationEmails } from "../lib/emailService.js";
 import { logError } from "../lib/errorLog.js";
-import { serializeUser } from "./authController.js";
+import { serializeUser, issueSession } from "./authController.js";
 
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
-
-// ── Inline helpers (mirrors authController.js internals) ─────────────────
-const cookieOptions = () => {
-  const isProd =
-    process.env.NODE_ENV === "production" ||
-    !!process.env.RENDER ||
-    (process.env.PORT !== undefined && process.env.PORT !== "3001");
-  return {
-    httpOnly: true,
-    secure: isProd,
-    sameSite: isProd ? "none" : "lax",
-    path: "/",
-  };
-};
 
 // Uses the SAME serializer as email/password login. The old minimal one
 // returned a different user shape (no profilePicture, symbol, store fields…)
@@ -139,22 +121,19 @@ async function loginOrCreateOAuthUser({
     );
 
     // 5. Issue JWT pair — same as normal login
-    const accessToken = generateAccessToken(user);
-    const refreshToken = generateRefreshToken(user);
-    const opts = cookieOptions();
-
-    res.cookie("accessToken", accessToken, {
-      ...opts,
-      maxAge: 24 * 60 * 60 * 1000,
-    });
-    res.cookie("refreshToken", refreshToken, {
-      ...opts,
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-    });
+    // Same session issue as email login (app gets refreshToken in body)
+    if (user.isActive === false) {
+      return res
+        .status(403)
+        .json({
+          message: "This account has been deactivated. Contact support.",
+        });
+    }
+    const tokens = issueSession(req, res, user);
 
     return res.status(200).json({
       message: "Login successful",
-      accessToken,
+      ...tokens,
       user: serializeUser(user, liveCountry),
       isNewUser:
         !user.createdAt ||

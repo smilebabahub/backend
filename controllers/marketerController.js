@@ -75,7 +75,15 @@ export const registerMarketer = async (req, res) => {
 // ── LOGIN ──────────────────────────────────────────────────────────────────
 export const loginMarketer = async (req, res) => {
   try {
-    const { email, password } = req.body;
+    // Strings only — an object here ({"$ne": null}) used to reach findOne
+    const email =
+      typeof req.body.email === "string"
+        ? req.body.email.trim().toLowerCase()
+        : "";
+    const password =
+      typeof req.body.password === "string" ? req.body.password : "";
+    if (!email || !password)
+      return res.status(400).json({ message: "Invalid credentials" });
 
     const marketer = await Marketer.findOne({ email });
     if (!marketer)

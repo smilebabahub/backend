@@ -31,7 +31,7 @@ import marketerRoutes, { updatesRouter } from "./routes/marketerRoute.js";
 import adBoostPaymentRoutes from "./routes/adBoostPaymentRoute.js";
 import newsRoutes from "./routes/newsRoutes.js";
 import promotionRoutes from "./routes/promotionRoutes.js";
-import adminPromotionRoutes from './routes/admin-promotions.js'
+import adminPromotionRoutes from "./routes/admin-promotions.js";
 import waitlistRoutes from "./routes/waitlist.js";
 import transferRoutes from "./routes/transferRoute.js";
 
@@ -50,8 +50,6 @@ import reportRoutes from "./routes/reportRoute.js";
 import { startAccountDeletionCron } from "./cron/accountDeletion.js";
 import onboardingRoutes from "./routes/vendorOnboardingRoute.js";
 import { createAdapter } from "@socket.io/redis-adapter";
-
-
 
 // ── Setup ─────────────────────────────────────────────────────────────────────
 if (!fs.existsSync("uploads")) fs.mkdirSync("uploads");
@@ -102,7 +100,6 @@ const REQUIRED_ENV = [
   "EMAIL_PASS",
 ];
 
-
 const missing = REQUIRED_ENV.filter((k) => {
   // Allow either the base key OR a country-specific variant
   if (k === "FLW_SECRET_KEY") {
@@ -132,7 +129,6 @@ if (missing.length) {
   if (process.env.NODE_ENV === "production") process.exit(1);
 }
 
-
 // ── CORS ──────────────────────────────────────────────────────────────────────
 // Exact origins always allowed
 // Extra origins from env — comma-separated, e.g.:
@@ -160,9 +156,12 @@ const ALLOWED_ORIGINS_EXACT = [
 ].filter(Boolean);
 
 // Pattern-matched origins (Vercel preview deployments)
+// Only previews inside YOUR Vercel team. The old second pattern
+// (/^https:\/\/smilebabahub.*\.vercel\.app$/) matched any project anyone
+// names "smilebabahub-…", which with credentials:true and SameSite=None
+// cookies let a stranger's site make logged-in requests as your users.
 const ALLOWED_ORIGIN_PATTERNS = [
   /^https:\/\/smilebabahub-[a-z0-9-]+-tettehs-projects\.vercel\.app$/,
-  /^https:\/\/smilebabahub.*\.vercel\.app$/,
 ];
 
 function isAllowedOrigin(origin) {
@@ -171,7 +170,6 @@ function isAllowedOrigin(origin) {
   if (ALLOWED_ORIGIN_PATTERNS.some((re) => re.test(origin))) return true;
   return false;
 }
-
 
 app.use(
   cors({
@@ -192,18 +190,33 @@ app.use(
 // Helmet — disable HSTS and COOP/COEP in dev to avoid 426s on http://localhost.
 // HSTS in particular makes browsers cache "always upgrade to HTTPS" which then
 // breaks http requests for the lifetime of the cache.
-app.use(helmet({
-  crossOriginResourcePolicy:   false,
-  crossOriginOpenerPolicy:     false,
-  crossOriginEmbedderPolicy:   false,
-  // HSTS only in production
-  hsts: process.env.NODE_ENV === "production"
-    ? { maxAge: 31536000, includeSubDomains: true }
-    : false,
-  // Disable Content-Security-Policy in dev — it commonly breaks Next dev HMR
-  contentSecurityPolicy: process.env.NODE_ENV === "production",
-}));
-app.use(morgan("common"));
+app.use(
+  helmet({
+    crossOriginResourcePolicy: false,
+    crossOriginOpenerPolicy: false,
+    crossOriginEmbedderPolicy: false,
+    // HSTS only in production
+    hsts:
+      process.env.NODE_ENV === "production"
+        ? { maxAge: 31536000, includeSubDomains: true }
+        : false,
+    // Disable Content-Security-Policy in dev — it commonly breaks Next dev HMR
+    contentSecurityPolicy: process.env.NODE_ENV === "production",
+  }),
+);
+// Same "common" format, but tokens in query strings (SSE ?token=…, reset
+// links, deletion confirms) are masked before they reach Render's logs.
+morgan.token("safe-url", (req) =>
+  (req.originalUrl || req.url || "").replace(
+    /([?&](?:token|access_token|refreshToken|code)=)[^&]*/gi,
+    "$1[redacted]",
+  ),
+);
+app.use(
+  morgan(
+    ':remote-addr - :remote-user [:date[clf]] ":method :safe-url HTTP/:http-version" :status :res[content-length]',
+  ),
+);
 app.use("/uploads", express.static("uploads"));
 
 // ── Proxy trust ───────────────────────────────────────────────────────────────
@@ -312,17 +325,14 @@ app.use("/smilebaba/support", supportRoutes);
 app.use("/smilebaba/reports", reportRoutes);
 app.use("/smilebaba/onboarding", onboardingRoutes);
 
-
 // ── Health check — used by BackendWakeUp component + uptime monitors ─────
 // Returns 200 immediately — just proves the server is awake.
 app.get("/smilebaba/health", (_req, res) =>
-  res
-    .status(200)
-    .json({
-      status: "ok",
-      uptime: Math.floor(process.uptime()),
-      ts: Date.now(),
-    }),
+  res.status(200).json({
+    status: "ok",
+    uptime: Math.floor(process.uptime()),
+    ts: Date.now(),
+  }),
 );
 app.get(
   "/smilebaba/payments/referral/:code",
@@ -383,7 +393,24 @@ startAccountDeletionCron();
 app.use((_req, res) => res.status(404).json({ message: "Route not found" }));
 app.use((err, _req, res, _next) => {
   console.error(err);
-  res.status(500).json({ message: err.message ?? "Internal server error" });
+  // Known client errors keep their status; everything else is a generic
+  // 500 in production (err.message used to leak Mongo/multer internals).
+  const status =
+    err.status ??
+    err.statusCode ??
+    (err.type === "entity.too.large"
+      ? 413
+      : err.type === "entity.parse.failed"
+        ? 400
+        : /not allowed by CORS|Origin .* not allowed/.test(err.message ?? "")
+          ? 403
+          : 500);
+  const expose = status < 500 || process.env.NODE_ENV !== "production";
+  res.status(status).json({
+    message: expose
+      ? (err.message ?? "Request failed")
+      : "Something went wrong. Please try again.",
+  });
 });
 
 // ── Start ─────────────────────────────────────────────────────────────────────

@@ -37,6 +37,9 @@ export const requireAdmin = async (req, res, next) => {
 
     // Attach full user so admin controllers can use it without another lookup
     req.adminUser = user;
+    // Controllers still read req.user.role. Use the DB answer, not the
+    // up-to-24h-old role baked into the JWT.
+    req.user.role = "admin";
     next();
   } catch (error) {
     console.error("requireAdmin error:", error);

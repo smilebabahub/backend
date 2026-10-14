@@ -308,6 +308,9 @@ const userSchema = new Schema(
     resetExpires: { type: Date, default: null },
     isActive: { type: Boolean, default: true },
     passwordChangedAt: { type: Date, default: null },
+    // Bumped on password reset/change. Every JWT carries it ("tv"); a token
+    // with an older version is rejected everywhere (see lib/authToken.js).
+    tokenVersion: { type: Number, default: 0 },
   },
   {
     timestamps: true,

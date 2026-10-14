@@ -1,33 +1,27 @@
-// middleware/authenticate.js
-import jwt from "jsonwebtoken";
-
-// Reads JWT from three locations in priority order:
-//   1. Authorization: Bearer <token>  — standard, used by axios interceptor
-//   2. Cookie accessToken             — set on login for browser sessions
-//   3. ?token= query param            — SSE / EventSource (can't set headers)
+// middleware/authMiddleWare.js
 //
-// ?token= is only accepted on GET requests so it can't be used on mutations.
-// req.user.userId is always normalised from either userId, id, or _id.
+// Verifies the access token (Authorization: Bearer … or accessToken cookie).
+//
+// Changed in Phase 1:
+//   • No more ?token= in the query string — morgan logged every URL, so
+//     tokens ended up in Render logs. (SSE routes have their own handlers.)
+//   • Checks tokenVersion + logout blacklist via lib/authToken.js, so a
+//     password reset or logout actually ends the session.
+//   • Rejects marketer tokens (same secret, no userId) on user routes.
 
-const authMiddleware = (req, res, next) => {
-  const headerToken = req.headers.authorization?.split(" ")[1];
-  const cookieToken = req.cookies?.accessToken;
-  const queryToken = req.method === "GET" ? req.query.token : undefined;
+import { readAccessToken, verifyAccessToken } from "../lib/authToken.js";
 
-  const token = headerToken ?? cookieToken ?? queryToken;
-
+const authMiddleware = async (req, res, next) => {
+  const token = readAccessToken(req);
   if (!token) {
     return res.status(401).json({ message: "Not authenticated" });
   }
-
   try {
-    const decoded = jwt.verify(token, process.env.JWT_ACCESS_SECRET);
-    req.user = {
-      ...decoded,
-      userId: decoded.userId ?? decoded.id ?? decoded._id,
-    };
+    const decoded = await verifyAccessToken(token);
+    req.user = { ...decoded, userId: decoded.userId };
+    req.token = decoded; // logout uses this to revoke the exact token
     next();
-  } catch (err) {
+  } catch {
     return res.status(401).json({ message: "Invalid or expired token" });
   }
 };

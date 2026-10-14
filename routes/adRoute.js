@@ -20,6 +20,7 @@ import {
 } from "../controllers/adController.js";
 import { requireVendor } from "../middleware/requireVendo.js";
 import authMiddleware from "../middleware/authMiddleWare.js";
+import { requireAdmin } from "../middleware/requireAdmin.js";
 
 const router = express.Router();
 
@@ -43,11 +44,10 @@ router.get("/:id", getAdById); // GET    /ads/:id
 router.patch("/:id", authMiddleware, updateAd); // PATCH  /ads/:id
 router.delete("/:id", authMiddleware, deleteAd); // DELETE /ads/:id
 
-
 // ── Authenticated (any logged-in user) ─────────────────────────────────────
 router.post("/:id/contact-click", authMiddleware, recordContactClick); // POST /ads/:id/contact-click
 
 // ── Admin only ─────────────────────────────────────────────────────────────
-router.patch("/:id/moderate", authMiddleware, moderateAd); // PATCH /ads/:id/moderate
+router.patch("/:id/moderate", authMiddleware, requireAdmin, moderateAd); // PATCH /ads/:id/moderate
 
 export default router;

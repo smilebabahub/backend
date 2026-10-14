@@ -2,8 +2,6 @@ import { logError } from "../lib/errorLog.js";
 import User from "../models/user.js";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
-import jwt from "jsonwebtoken";
-import nodemailer from "nodemailer";
 import {
   sendRegistrationEmails,
   sendPasswordResetEmail,
@@ -15,6 +13,15 @@ import {
   generateAccessToken,
   generateRefreshToken,
 } from "../utils/generateTokens.js";
+import {
+  verifyRefreshToken,
+  verifyAccessToken,
+  revokeToken,
+  readAccessToken,
+  forgetTokenVersion,
+  isAppClient,
+  retireRefreshToken,
+} from "../lib/authToken.js";
 import axios from "axios";
 import { cancelDeletionOnLogin } from "./supportController.js";
 
@@ -113,7 +120,7 @@ const isAdminEmail = (email = "") => ADMIN_EMAILS.has(email.toLowerCase());
  * (search for "30 minutes").
  */
 const RESET_WINDOW_MS = 30 * 60 * 1000;
- 
+
 const SITE = (
   process.env.NEXT_PUBLIC_APP_URL ??
   process.env.FRONTEND_URL ??
@@ -335,13 +342,48 @@ const cookieOptions = () => {
   };
 };
 
+// ── Session issue ──────────────────────────────────────────────────────────
+// Sets both cookies (web) and returns the tokens. Mobile clients send
+// `X-Client: app` and also get the refresh token in the JSON body — the
+// app has no cookie jar it can rely on, which is why app sessions used to
+// die after a day (refresh read the cookie only, and login never returned
+// a refresh token in the body).
+export function issueSession(req, res, user) {
+  const accessToken = generateAccessToken(user);
+  const refreshToken = generateRefreshToken(user);
+  const opts = cookieOptions();
+  res.cookie("accessToken", accessToken, {
+    ...opts,
+    maxAge: 24 * 60 * 60 * 1000,
+  });
+  res.cookie("refreshToken", refreshToken, {
+    ...opts,
+    maxAge: 30 * 24 * 60 * 60 * 1000,
+  });
+  return isAppClient(req) ? { accessToken, refreshToken } : { accessToken };
+}
+
 // ── REGISTER ───────────────────────────────────────────────────────────────
 export const register = async (req, res) => {
   try {
-    const { username, email, password, phone } = req.body;
+    const username =
+      typeof req.body.username === "string" ? req.body.username.trim() : "";
+    const email =
+      typeof req.body.email === "string"
+        ? req.body.email.trim().toLowerCase()
+        : "";
+    const password =
+      typeof req.body.password === "string" ? req.body.password : "";
+    const phone =
+      typeof req.body.phone === "string" ? req.body.phone.trim() : "";
 
     if (!username || !email || !password || !phone) {
       return res.status(400).json({ message: "All fields are required" });
+    }
+    if (password.length < 8) {
+      return res
+        .status(400)
+        .json({ message: "Use at least 8 characters for your password." });
     }
 
     // Validate email — format, disposable domain, DNS MX record
@@ -387,8 +429,13 @@ export const register = async (req, res) => {
       ? cfResult.country
       : geoData?.country || "Ghana";
 
+    // Signed in straight away. The app already expected tokens here and
+    // stored `undefined` when none came back, so new users hit 401s
+    // until they logged in again.
+    const tokens = issueSession(req, res, user);
     res.status(200).json({
       message: "Registration successful",
+      ...tokens,
       user: serializeUser(user, countryForSer),
     });
 
@@ -400,23 +447,44 @@ export const register = async (req, res) => {
       city: geoData.city,
     }).catch((e) => console.error("[register] email error:", e.message));
   } catch (error) {
-    res.status(500).json({ message: error.message });
+    console.error("[register]", error);
+    if (error?.code === 11000) {
+      return res
+        .status(409)
+        .json({ message: "An account with this email already exists" });
+    }
+    res
+      .status(500)
+      .json({ message: "Couldn't create your account. Please try again." });
   }
 };
 
 // ── LOGIN ──────────────────────────────────────────────────────────────────
 export const login = async (req, res) => {
   try {
-    const { email, password } = req.body;
+    // Strings only. A JSON body like {"email":{"$regex":"^a"}} used to go
+    // straight into findOne, and the two different error messages told the
+    // caller whether the email existed.
+    const email =
+      typeof req.body.email === "string"
+        ? req.body.email.trim().toLowerCase()
+        : "";
+    const password =
+      typeof req.body.password === "string" ? req.body.password : "";
+    const BAD = { message: "Incorrect email or password" };
+    if (!email || !password) return res.status(400).json(BAD);
 
     const user = await User.findOne({ email });
-    if (!user) return res.status(400).json({ message: "Invalid credentials" });
+    if (!user || !user.password) return res.status(400).json(BAD);
 
     const isMatch = await bcrypt.compare(password, user.password);
-    if (!isMatch) {
+    if (!isMatch) return res.status(400).json(BAD);
+    if (user.isActive === false) {
       return res
-        .status(400)
-        .json({ message: "Incorrect username and password" });
+        .status(403)
+        .json({
+          message: "This account has been deactivated. Contact support.",
+        });
     }
 
     // The deletion confirmation email promises that signing in cancels
@@ -466,23 +534,12 @@ export const login = async (req, res) => {
     });
 
     const updatedUser = await User.findById(user._id);
-    const accessToken = generateAccessToken(updatedUser);
-    const refreshToken = generateRefreshToken(updatedUser);
-    const opts = cookieOptions();
-
-    res.cookie("accessToken", accessToken, {
-      ...opts,
-      maxAge: 24 * 60 * 60 * 1000,
-    });
-    res.cookie("refreshToken", refreshToken, {
-      ...opts,
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-    });
+    const tokens = issueSession(req, res, updatedUser);
 
     // Pass liveCountry so Nigerians get NGN even if DB has wrong country stored
     res.status(200).json({
       message: "Login successful",
-      accessToken,
+      ...tokens,
       user: serializeUser(updatedUser, liveCountry),
     });
   } catch (error) {
@@ -508,27 +565,37 @@ export const getCurrentUser = async (req, res) => {
 
 // ── REFRESH TOKEN ──────────────────────────────────────────────────────────
 export const refresh = async (req, res) => {
-  const token = req.cookies.refreshToken;
+  // Web: httpOnly cookie. App: { refreshToken } in the body.
+  const fromBody =
+    typeof req.body?.refreshToken === "string" ? req.body.refreshToken : null;
+  const token = fromBody ?? req.cookies?.refreshToken;
   if (!token) return res.status(401).json({ message: "No refresh token" });
 
   try {
-    const decoded = jwt.verify(token, process.env.JWT_REFRESH_SECRET);
+    const decoded = await verifyRefreshToken(token);
     const user = await User.findById(decoded.userId);
-
-    if (!user)
+    if (!user || user.isActive === false) {
       return res.status(401).json({ message: "User no longer exists" });
+    }
 
-    const accessToken = generateAccessToken(user);
-    const opts = cookieOptions();
+    // Rotate: the old refresh token is revoked and a new pair issued, so a
+    // stolen refresh token is only good until the real owner next refreshes.
+    await retireRefreshToken(decoded);
+    const tokens = issueSession(req, res, user);
+    if (fromBody && !tokens.refreshToken) {
+      // Body-based caller without the X-Client header — still return the
+      // new refresh token, or it would be logged out on the next refresh.
+      const opts = cookieOptions();
+      tokens.refreshToken = generateRefreshToken(user);
+      res.cookie("refreshToken", tokens.refreshToken, {
+        ...opts,
+        maxAge: 30 * 24 * 60 * 60 * 1000,
+      });
+    }
 
-    res.cookie("accessToken", accessToken, {
-      ...opts,
-      maxAge: 24 * 60 * 60 * 1000,
-    });
-
-    return res.status(200).json({ accessToken, message: "Token refreshed" });
-  } catch (error) {
-    return res.status(403).json({ message: "Invalid refresh token" });
+    return res.status(200).json({ ...tokens, message: "Token refreshed" });
+  } catch {
+    return res.status(401).json({ message: "Invalid refresh token" });
   }
 };
 
@@ -537,24 +604,22 @@ export const logout = async (req, res) => {
   try {
     const opts = cookieOptions();
 
-    // Blacklist the current access token so it can't be reused
-    // even if someone saved it before logout (belt-and-suspenders security)
-    const headerToken = req.headers.authorization?.split(" ")[1];
-    const cookieToken = req.cookies?.accessToken;
-    const token = headerToken ?? cookieToken;
-
-    if (token) {
+    // Revoke the access token used for this request…
+    const access = readAccessToken(req);
+    if (access) {
       try {
-        const decoded = jwt.verify(token, process.env.JWT_ACCESS_SECRET);
-        // jti may or may not be present depending on generateAccessToken version
-        // If no jti, use userId+iat as a unique key
-        const key = decoded.jti ?? `${decoded.userId}:${decoded.iat}`;
-        const expiresIn = (decoded.exp ?? 0) - Math.floor(Date.now() / 1000);
-        if (expiresIn > 0) {
-          await blacklistToken(key, expiresIn);
-        }
+        await revokeToken(await verifyAccessToken(access));
       } catch {
-        // Token already expired or invalid — no need to blacklist
+        /* already invalid */
+      }
+    }
+    // …and the refresh token, from cookie (web) or body (app)
+    const refresh = req.body?.refreshToken ?? req.cookies?.refreshToken;
+    if (typeof refresh === "string") {
+      try {
+        await revokeToken(await verifyRefreshToken(refresh));
+      } catch {
+        /* already invalid */
       }
     }
 
@@ -567,7 +632,6 @@ export const logout = async (req, res) => {
   }
 };
 
-
 export const forgotPassword = async (req, res) => {
   // The same sentence whatever happens. An attacker learns nothing from
   // the response, and a real user isn't shown our infrastructure
@@ -575,25 +639,27 @@ export const forgotPassword = async (req, res) => {
   const SAME_ANSWER = {
     message: "If an account exists for that address, we've sent a reset link.",
   };
- 
+
   try {
-    const email = String(req.body.email ?? "").trim().toLowerCase();
- 
+    const email = String(req.body.email ?? "")
+      .trim()
+      .toLowerCase();
+
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return res.status(400).json({ message: "Enter a valid email address." });
     }
- 
+
     const user = await User.findOne({ email }).select(
       "_id email username isActive",
     );
- 
+
     // Answer identically for an address with no account. Timing differs
     // slightly either way, but the response doesn't — and that's the
     // part anyone would actually scrape.
     if (!user || user.isActive === false) {
       return res.status(200).json(SAME_ANSWER);
     }
- 
+
     // Raw token in the email, hash in the database — same reasoning as a
     // password. If the database leaks, the tokens in it are useless.
     const resetToken = crypto.randomBytes(32).toString("hex");
@@ -601,19 +667,19 @@ export const forgotPassword = async (req, res) => {
       .createHash("sha256")
       .update(resetToken)
       .digest("hex");
- 
+
     user.passwordResetToken = hashedToken;
     user.passwordResetExpires = Date.now() + RESET_WINDOW_MS;
     await user.save();
- 
+
     // Query param, because that's what the page reads
     const resetUrl = `${SITE}/auth/reset-password?token=${resetToken}`;
- 
+
     // Respond first. A slow or failing SMTP connection is ours to fix,
     // not something to hold a request open for — and a 500 here would
     // tell an attacker the address was real.
     res.status(200).json(SAME_ANSWER);
- 
+
     sendPasswordResetEmail({
       email: user.email,
       username: user.username,
@@ -631,53 +697,57 @@ export const forgotPassword = async (req, res) => {
         }
       })
       .catch((err) =>
-        console.error(`[forgot-password] EMAIL CRASHED for ${user.email}: ${err.message}`),
+        console.error(
+          `[forgot-password] EMAIL CRASHED for ${user.email}: ${err.message}`,
+        ),
       );
   } catch (err) {
     console.error("[forgotPassword]", err);
- 
+
     // The old version returned nothing here, so the request hung until
     // the client gave up
     if (!res.headersSent) {
-      res.status(500).json({ message: "Something went wrong. Please try again." });
+      res
+        .status(500)
+        .json({ message: "Something went wrong. Please try again." });
     }
   }
 };
- 
+
 // ═══════════════════════════════════════════════════════════════════════
 // POST /auth/reset-password
 // ═══════════════════════════════════════════════════════════════════════
 export const resetPassword = async (req, res) => {
   try {
     const { token, password } = req.body;
- 
+
     if (!token || !password) {
       return res.status(400).json({ message: "Missing token or password." });
     }
- 
+
     if (String(password).length < 8) {
       return res.status(400).json({
         message: "Use at least 8 characters.",
       });
     }
- 
+
     const hashedToken = crypto
       .createHash("sha256")
       .update(String(token))
       .digest("hex");
- 
+
     const user = await User.findOne({
       passwordResetToken: hashedToken,
       passwordResetExpires: { $gt: Date.now() },
     });
- 
+
     if (!user) {
       return res.status(400).json({
         message: "This link has expired or has already been used.",
         code: "INVALID_TOKEN",
       });
     }
- 
+
     // Stop someone resetting to the password they're already using —
     // usually a sign they've misread the email and don't realise
     // nothing changed
@@ -687,21 +757,22 @@ export const resetPassword = async (req, res) => {
         message: "That's your current password. Choose a different one.",
       });
     }
- 
+
     user.password = await bcrypt.hash(String(password), 10);
     user.passwordResetToken = undefined;
     user.passwordResetExpires = undefined;
- 
-    // Anyone holding an old refresh token loses it. If the reset happened
-    // because someone else had access, this is the part that actually
-    // removes them.
-    user.refreshTokens = [];
+
+    // Every token issued before this moment stops working, on every device.
+    // (The old `user.refreshTokens = []` wrote a field that wasn't in the
+    // schema, so it did nothing.)
+    user.tokenVersion = (user.tokenVersion ?? 0) + 1;
     user.passwordChangedAt = new Date();
- 
+
     await user.save();
- 
+    forgetTokenVersion(user._id);
+
     res.status(200).json({ message: "Password reset successful" });
- 
+
     // Tell them it happened. If it wasn't them, this is how they find
     // out in time to do something about it.
     sendPasswordChangedEmail({
@@ -711,10 +782,11 @@ export const resetPassword = async (req, res) => {
     }).catch(() => {});
   } catch (err) {
     console.error("[resetPassword]", err);
-    res.status(500).json({ message: "Something went wrong. Please try again." });
+    res
+      .status(500)
+      .json({ message: "Something went wrong. Please try again." });
   }
 };
- 
 
 // ── GUEST LOCATION — GET /auth/guest-location ──────────────────────────────
 // Returns country + currency for unauthenticated visitors based on their IP.
@@ -853,9 +925,6 @@ export const adminSwitchCountry = async (req, res) => {
   }
 };
 
-
-
-
 // ── PATCH /auth/profile — update user profile ─────────────────────────────
 export const updateProfile = async (req, res) => {
   try {
@@ -972,14 +1041,16 @@ export const updateProfile = async (req, res) => {
   }
 };
 
-
-
-
 // ── PATCH /auth/password — change password ─────────────────────────────────
 export const changePassword = async (req, res) => {
   try {
     const userId = req.user.userId;
-    const { currentPassword, newPassword } = req.body;
+    const currentPassword =
+      typeof req.body.currentPassword === "string"
+        ? req.body.currentPassword
+        : "";
+    const newPassword =
+      typeof req.body.newPassword === "string" ? req.body.newPassword : "";
 
     if (!currentPassword || !newPassword) {
       return res.status(400).json({ message: "Both passwords are required" });
@@ -990,17 +1061,27 @@ export const changePassword = async (req, res) => {
         .json({ message: "New password must be at least 8 characters" });
     }
 
-    const user = await User.findById(userId).select("password");
+    const user = await User.findById(userId).select(
+      "password tokenVersion role",
+    );
     if (!user) return res.status(404).json({ message: "User not found" });
 
     const match = await bcrypt.compare(currentPassword, user.password);
     if (!match)
-      return res.status(401).json({ message: "Current password is incorrect" });
+      // 400, not 401 — a 401 makes the clients think the session expired
+      return res.status(400).json({ message: "Current password is incorrect" });
 
     user.password = await bcrypt.hash(newPassword, 12);
+    // Sign out every other device; this one gets fresh tokens below
+    user.tokenVersion = (user.tokenVersion ?? 0) + 1;
+    user.passwordChangedAt = new Date();
     await user.save();
+    forgetTokenVersion(user._id);
 
-    res.status(200).json({ message: "Password changed successfully" });
+    const tokens = issueSession(req, res, user);
+    res
+      .status(200)
+      .json({ message: "Password changed successfully", ...tokens });
   } catch (err) {
     console.error("changePassword error:", err);
     res.status(500).json({ message: "Failed to change password" });
@@ -1020,12 +1101,10 @@ export const updateNotifications = async (req, res) => {
     ).select("-password -loginHistory");
     if (!user) return res.status(404).json({ message: "User not found" });
 
-    res
-      .status(200)
-      .json({
-        message: "Notification preferences saved",
-        user: serializeUser(user),
-      });
+    res.status(200).json({
+      message: "Notification preferences saved",
+      user: serializeUser(user),
+    });
   } catch (err) {
     res.status(500).json({ message: "Failed to save notifications" });
   }
@@ -1084,9 +1163,6 @@ export const updateShipping = async (req, res) => {
     res.status(500).json({ message: "Failed to save shipping settings" });
   }
 };
-
-
-
 
 // ── POST /auth/promotion — submit promotional video campaign ───────────────
 export const submitPromotion = async (req, res) => {
@@ -1173,12 +1249,10 @@ ${description}
       });
     }
 
-    res
-      .status(201)
-      .json({
-        message:
-          "Promotion submitted successfully. We will review and contact you within 2–3 business days.",
-      });
+    res.status(201).json({
+      message:
+        "Promotion submitted successfully. We will review and contact you within 2–3 business days.",
+    });
   } catch (err) {
     console.error("submitPromotion error:", err);
     res.status(500).json({ message: "Failed to submit promotion" });

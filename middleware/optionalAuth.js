@@ -1,23 +1,19 @@
-// ═══════════════════════════════════════════════════════════════════════
-// middleware/optionalAuth.js  — NEW, if you don't have one
-//
-// Same as authMiddleware but never rejects. A guest reporting a scam
-// shouldn't hit a 401.
-// ═══════════════════════════════════════════════════════════════════════
+// middleware/optionalAuth.js
+// Attaches req.user when a valid token is present, otherwise carries on as a
+// guest. Previously verified with JWT_SECRET while tokens are signed with
+// JWT_ACCESS_SECRET, so it never recognised anyone — and it ignored cookies.
 
-import jwt from "jsonwebtoken";
+import { readAccessToken, verifyAccessToken } from "../lib/authToken.js";
 
-export default function optionalAuth(req, _res, next) {
-  const header = req.headers.authorization ?? "";
-  const token = header.startsWith("Bearer ") ? header.slice(7) : null;
-
-  if (!token) return next();
-
-  try {
-    req.user = jwt.verify(token, process.env.JWT_SECRET);
-  } catch {
-    // An expired token on a public route is not an error — treat them
-    // as a guest and carry on.
+export default async function optionalAuth(req, _res, next) {
+  const token = readAccessToken(req);
+  if (token) {
+    try {
+      const decoded = await verifyAccessToken(token);
+      req.user = { ...decoded, userId: decoded.userId };
+    } catch {
+      /* invalid / expired → treat as guest */
+    }
   }
   next();
 }
