@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 // controllers/orderController.js
 //
 // Full order lifecycle.
@@ -46,6 +47,8 @@ import {
   initializeGatewayPayment,
   verifyGatewayPayment,
   verifyWebhookSignature,
+  paymentMatches,
+  createRefund,
 } from "../lib/paymentGateway.js";
 import { notify } from "../lib/notify.js";
 import {
@@ -647,7 +650,7 @@ export const initOrderPayment = async (req, res) => {
       .lean();
 
     // Fresh ref every attempt so a failed payment can be retried cleanly
-    const tx_ref = `smilebaba-order-${groupRef}-${Date.now()}`;
+    const tx_ref = `${orderRefPrefix(groupRef)}${Date.now()}`;
     await Order.updateMany(
       { _id: { $in: payable.map((o) => o._id) } },
       { $set: { flwTxRef: tx_ref } },
@@ -733,18 +736,27 @@ export const initOrderPayment = async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════
 export const verifyOrderPayment = async (req, res) => {
   try {
-    const { orderGroup, orderId, transaction_id } = req.body;
+    // Every name the clients send: the website posts transactionId/txRef,
+    // the app posts orderGroup/orderId only. The old code read only
+    // `transaction_id`, so web verifies always fell through to the broken
+    // tx_ref-as-id lookup and stayed "pending".
+    const b = req.body ?? {};
+    const orderGroup = typeof b.orderGroup === "string" ? b.orderGroup : undefined;
+    const orderId = b.orderId;
+    const txRef = b.txRef ?? b.tx_ref;
+    const transactionId = b.transaction_id ?? b.transactionId;
     const buyerId = req.user.userId;
 
-    if (!orderGroup && !orderId) {
-      return res
-        .status(400)
-        .json({ message: "orderGroup or orderId is required" });
+    let orders = [];
+    if (orderGroup) {
+      orders = await Order.find({ orderGroup, buyer: buyerId });
+    } else if (orderId && mongoose.Types.ObjectId.isValid(String(orderId))) {
+      orders = await Order.find({ _id: orderId, buyer: buyerId });
+    } else if (typeof txRef === "string" && txRef.startsWith("smilebaba-order-")) {
+      orders = await Order.find({ flwTxRef: txRef, buyer: buyerId });
+    } else {
+      return res.status(400).json({ message: "orderGroup, orderId or txRef is required" });
     }
-
-    const orders = orderGroup
-      ? await Order.find({ orderGroup, buyer: buyerId })
-      : await Order.find({ _id: orderId, buyer: buyerId });
 
     if (orders.length === 0) {
       return res.status(404).json({ message: "Order not found" });
@@ -765,10 +777,10 @@ export const verifyOrderPayment = async (req, res) => {
     try {
       payment = await verifyGatewayPayment({
         countryCode: countryFromCurrency(pending[0].currency),
-        transactionId: transaction_id ?? pending[0].flwTxRef,
+        transactionId: transactionId ?? pending[0].flwTxRef,
       });
     } catch (e) {
-      console.warn("[verifyOrderPayment] gateway lookup failed:", e.message);
+      console.warn("[verifyOrderPayment] gateway lookup failed:", e.response?.data?.message ?? e.message);
       return res.status(200).json({
         status: "pending",
         orders: orders.map(sanitiseOrder),
@@ -784,22 +796,9 @@ export const verifyOrderPayment = async (req, res) => {
       });
     }
 
-    // Amount is checked against the GROUP total, not one order.
-    // Overpayment is fine (gateway fees); underpayment beyond 5% is refused.
-    const expected = money(pending.reduce((s, o) => s + o.total, 0));
-    const diff = Number(payment.amount) - expected;
-    if (diff < 0 && Math.abs(diff) / expected > 0.05) {
-      console.error("[verifyOrderPayment] underpayment", {
-        paid: payment.amount,
-        expected,
-      });
-      return res.status(400).json({
-        message: "Payment amount doesn't match your order total",
-      });
-    }
-
-    for (const order of pending) {
-      await markOrderPaid({ order, payment });
+    const result = await settleOrderPayment({ pending, payment, source: "verify" });
+    if (!result.ok) {
+      return res.status(400).json({ message: result.message, code: result.code });
     }
 
     const fresh = await Order.find({
@@ -880,30 +879,20 @@ export const orderPaymentWebhook = async (req, res) => {
     const pending = orders.filter((o) => o.status === "pending");
     if (pending.length === 0) return res.status(200).end(); // idempotent
 
-    const amount = Number(data.charged_amount ?? data.amount);
-    const expected = money(pending.reduce((s, o) => s + o.total, 0));
-    const diff = amount - expected;
-
-    if (diff < 0 && Math.abs(diff) / expected > 0.05) {
-      console.error("[orderPaymentWebhook] underpayment", {
-        paid: amount,
-        expected,
-        orderGroup: meta.orderGroup,
+    // Ask Flutterwave rather than trusting the webhook body's numbers
+    let payment;
+    try {
+      payment = await verifyGatewayPayment({
+        countryCode: countryFromCurrency(pending[0].currency),
+        transactionId: data.id ?? data.tx_ref,
       });
-      return res.status(200).end();
+    } catch (e) {
+      console.error("[orderPaymentWebhook] re-verify failed:", e.message);
+      return res.status(500).end(); // Flutterwave retries later
     }
 
-    for (const order of pending) {
-      await markOrderPaid({
-        order,
-        payment: {
-          id: data.id,
-          amount,
-          currency: data.currency,
-          tx_ref: data.tx_ref ?? data.reference,
-        },
-      });
-    }
+    const result = await settleOrderPayment({ pending, payment, source: "webhook" });
+    if (!result.ok) console.error("[orderPaymentWebhook] not settled:", result.code, result.message);
 
     res.status(200).end();
   } catch (err) {
@@ -933,14 +922,33 @@ export const updateOrderStatus = async (req, res) => {
       return res.status(403).json({ message: "Not authorised" });
     }
 
-    if (order.status === "pending" && status !== "cancelled") {
+    // Allowed moves. Before, anything went: a delivered order could be
+    // cancelled, and a cancelled one marked delivered (releasing escrow).
+    const NEXT = {
+      pending: ["cancelled"],
+      // pickup / food can go straight to delivered
+      confirmed: ["dispatched", "delivered", "cancelled"],
+      dispatched: ["delivered", "cancelled"],
+    };
+    if (!(NEXT[order.status] ?? []).includes(status)) {
       return res.status(409).json({
-        message: "This order hasn't been paid for yet.",
+        message:
+          order.status === "pending"
+            ? "This order hasn't been paid for yet."
+            : `A ${order.status} order can't be changed to ${status}.`,
+        code: "INVALID_TRANSITION",
       });
     }
 
+    const wasPaid = !!order.paidAt;
     order.status = status;
     addTimelineEntry(order, status, { actor: "vendor", note });
+
+    // Vendor cancelling a PAID order: the buyer gets their money back.
+    // Previously nothing was refunded at all.
+    if (status === "cancelled" && wasPaid) {
+      await refundOrderToBuyer(order, "Vendor cancelled the order");
+    }
 
     if (status === "dispatched") order.shippedAt = new Date();
     if (status === "delivered") order.deliveredAt = new Date();
@@ -1195,12 +1203,94 @@ export const reportDispute = async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════
 
 /** Mark one order paid and write its ledger row. Idempotent. */
-async function markOrderPaid({ order, payment }) {
-  if (order.status !== "pending") return;
+/**
+ * Refund one paid order to the buyer and zero it on the vendor's pending
+ * balance with an offsetting ledger row. Split-at-source orders already
+ * paid the vendor at charge time, so those are flagged for a manual
+ * refund instead of silently costing the platform.
+ */
+async function refundOrderToBuyer(order, reason) {
+  if (order.escrowStatus !== "held") {
+    order.refundStatus = "manual";
+    console.error(`[order refund] ${order._id} escrow is ${order.escrowStatus} — refund manually`);
+    return;
+  }
+  order.escrowStatus = "refunded";
+  const sale = await VendorLedger.findOne({ order: order._id, type: "sale", status: "pending" }).lean();
+  if (sale) {
+    await VendorLedger.create({
+      vendor: sale.vendor,
+      amount: -Math.abs(sale.amount),
+      currency: sale.currency,
+      order: order._id,
+      type: "refund",
+      status: "pending",
+      notes: `Reversed — ${reason}`,
+    });
+  }
+  try {
+    await createRefund({
+      countryCode: countryFromCurrency(order.currency),
+      flwTxId: order.flwTxId,
+      amount: order.total, // partial refund works for group payments
+      reason,
+    });
+    order.refundStatus = "processed";
+  } catch (e) {
+    order.refundStatus = "failed";
+    console.error(
+      `[order refund] FAILED for ${order._id} (flwTxId ${order.flwTxId}) — refund manually in Flutterwave:`,
+      e.response?.data?.message ?? e.message,
+    );
+  }
+}
 
-  order.status = "confirmed";
-  order.paidAt = new Date();
-  order.flwTxId = String(payment.id ?? "");
+/** Every tx_ref issued for this order group starts with this. */
+function orderRefPrefix(groupRef) {
+  return `smilebaba-order-${groupRef}-`;
+}
+
+/**
+ * Shared by verify and webhook. The charge must be for THESE orders
+ * (tx_ref prefix), in their currency, for at least 99% of the group total.
+ */
+async function settleOrderPayment({ pending, payment, source }) {
+  const groupRef = pending[0].orderGroup ?? String(pending[0]._id);
+  const ref = String(payment?.tx_ref ?? "");
+  if (ref && !ref.startsWith(orderRefPrefix(groupRef))) {
+    console.error(`[order ${source}] tx_ref ${ref} is not for group ${groupRef}`);
+    return { ok: false, code: "WRONG_REFERENCE", message: "That payment isn't for this order." };
+  }
+  const expected = money(pending.reduce((s, o) => s + o.total, 0));
+  const match = paymentMatches(payment, {
+    txRef: null,
+    amount: expected,
+    currency: pending[0].currency,
+  });
+  if (!match.ok) {
+    console.error(`[order ${source}] ${groupRef}: ${match.reason}`);
+    return { ok: false, code: match.code, message: "Payment amount or currency doesn't match your order total." };
+  }
+  for (const order of pending) await markOrderPaid({ order, payment });
+  return { ok: true };
+}
+
+async function markOrderPaid({ order: stale, payment }) {
+  // Atomic claim — verify and webhook racing each other used to both pass
+  // the "still pending?" check and credit the vendor ledger twice.
+  const order = await Order.findOneAndUpdate(
+    { _id: stale._id, status: "pending" },
+    {
+      $set: {
+        status: "confirmed",
+        paidAt: new Date(),
+        flwTxId: String(payment.id ?? ""),
+      },
+    },
+    { new: true },
+  );
+  if (!order) return;
+
   addTimelineEntry(order, "paid", { actor: "system" });
 
   if (order.paymentModel === "split_at_source") {

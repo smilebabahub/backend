@@ -75,6 +75,8 @@ const orderSchema = new mongoose.Schema(
     },
     refundEligible: { type: Boolean, default: true }, // computed based on policy + current state
     refundRequestedAt: Date,
+    // Outcome of an actual refund call to Flutterwave (vendor cancel)
+    refundStatus: { type: String, enum: ["none", "processed", "failed", "manual"], default: "none" },
     refundReason: String,
     refundNotes: String,
 

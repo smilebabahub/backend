@@ -12,6 +12,7 @@ import User from "../models/user.js";
 import { sendRegistrationEmails } from "../lib/emailService.js";
 import { logError } from "../lib/errorLog.js";
 import { serializeUser, issueSession } from "./authController.js";
+import { signTwoFactorChallenge } from "../lib/authToken.js";
 
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
@@ -123,11 +124,15 @@ async function loginOrCreateOAuthUser({
     // 5. Issue JWT pair — same as normal login
     // Same session issue as email login (app gets refreshToken in body)
     if (user.isActive === false) {
-      return res
-        .status(403)
-        .json({
-          message: "This account has been deactivated. Contact support.",
-        });
+      return res.status(403).json({ message: "This account has been deactivated. Contact support." });
+    }
+    // Two-factor applies to Google/Facebook sign-in too
+    if (user.twoFactor?.enabled) {
+      return res.status(200).json({
+        requires2FA: true,
+        challengeToken: signTwoFactorChallenge(user, { country: liveCountry }),
+        message: "Enter the 6-digit code from Google Authenticator.",
+      });
     }
     const tokens = issueSession(req, res, user);
 

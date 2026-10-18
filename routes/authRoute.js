@@ -24,6 +24,14 @@ import {
 import { authenticate } from "../middleware/authMiddleWare.js";
 import { googleLogin, facebookLogin } from "../controllers/oauthController.js";
 import { registerPushToken, removePushToken, setPushEnabled } from "../controllers/pushController.js";
+import {
+  twoFactorStatus,
+  twoFactorSetup,
+  twoFactorEnable,
+  twoFactorDisable,
+  twoFactorRegenerateBackupCodes,
+  twoFactorVerifyLogin,
+} from "../controllers/twoFactorController.js";
 
 const router = express.Router();
 
@@ -141,5 +149,30 @@ router.post("/promotion", authenticate, submitPromotion);
 router.post("/push-token",     authenticate, registerPushToken);
 router.delete("/push-token",   authenticate, removePushToken);
 router.patch("/push-settings", authenticate, setPushEnabled);
+
+// ── Two-factor (Google Authenticator) ─────────────────────────────────────
+// verify-login is public (the user has no session yet) — rate limited per IP
+// here, and locked per account after 5 wrong codes in the controller.
+const twoFactorLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  message: { message: "Too many attempts. Try again in 15 minutes." },
+  keyGenerator: (req) => {
+    const ip = resolveClientIP(req) || req.ip || "127.0.0.1";
+    try {
+      return ipKeyGenerator(ip);
+    } catch {
+      return ip;
+    }
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+router.post("/2fa/verify-login", twoFactorLimiter, twoFactorVerifyLogin);
+router.get("/2fa/status", authenticate, twoFactorStatus);
+router.post("/2fa/setup", authenticate, twoFactorLimiter, twoFactorSetup);
+router.post("/2fa/enable", authenticate, twoFactorLimiter, twoFactorEnable);
+router.post("/2fa/disable", authenticate, twoFactorLimiter, twoFactorDisable);
+router.post("/2fa/backup-codes", authenticate, twoFactorLimiter, twoFactorRegenerateBackupCodes);
 
 export default router;

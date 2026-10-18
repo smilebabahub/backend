@@ -1,3 +1,4 @@
+import { escapeRegex } from "../lib/sanitize.js";
 // controllers/adController.js
 import { logError } from "../lib/errorLog.js";
 import mongoose from "mongoose";
@@ -446,8 +447,8 @@ export const getAds = async (req, res) => {
 
     // Optional field filters (flat — no $or conflict)
     if (region)
-      baseFilter["location.region"] = { $regex: region, $options: "i" };
-    if (city) baseFilter["location.city"] = { $regex: city, $options: "i" };
+      baseFilter["location.region"] = { $regex: escapeRegex(region), $options: "i" };
+    if (city) baseFilter["location.city"] = { $regex: escapeRegex(city), $options: "i" };
 
     // Category accepts one value or a comma-separated list. A single value
     // behaves exactly as before, so nothing existing changes.
@@ -1101,7 +1102,7 @@ export const getSearchSuggestions = async (req, res) => {
     const filter = {
       isActive: true,
       "moderation.status": "approved",
-      title: { $regex: q, $options: "i" },
+      title: { $regex: escapeRegex(q), $options: "i" },
     };
     if (country) filter["location.country"] = country;
 

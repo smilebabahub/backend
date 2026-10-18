@@ -99,7 +99,7 @@ router.post("/", async (req, res) => {
       return res.json({ message: "You're already on the list" });
     }
     console.error("[waitlist POST]", err);
-    return res.status(500).json({ message: err.message });
+    return res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 });
 
@@ -149,7 +149,7 @@ router.get("/", authenticate, requireAdmin, async (req, res) => {
     });
   } catch (err) {
     console.error("[waitlist GET]", err);
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 });
 
@@ -173,7 +173,7 @@ router.patch("/:id", authenticate, requireAdmin, async (req, res) => {
     res.json({ entry });
   } catch (err) {
     console.error("[waitlist PATCH]", err);
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 });
 
@@ -186,7 +186,7 @@ router.delete("/:id", authenticate, requireAdmin, async (req, res) => {
     res.json({ ok: true });
   } catch (err) {
     console.error("[waitlist DELETE]", err);
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 });
 

@@ -12,6 +12,29 @@ export function buildRoomId(userAId, userBId) {
   return `room_${ids[0]}_${ids[1]}`;
 }
 
+const isObjectId = (v) => /^[a-f0-9]{24}$/i.test(String(v ?? ""));
+
+/**
+ * Only https Cloudinary images, as a plain URL string. The schema stores
+ * { url, type, name }, but clients send and render a string — sending a
+ * string made Mongoose throw (every photo failed) and the empty default
+ * object made the app draw a blank image under EVERY text message.
+ */
+export function cleanAttachment(a) {
+  const url = typeof a === "string" ? a : a?.url;
+  if (typeof url !== "string") return null;
+  if (!/^https:\/\/res\.cloudinary\.com\/[^\s"'<>]+$/i.test(url)) return null;
+  return url.slice(0, 1000);
+}
+
+/** The shape every client gets: attachment is a URL string or null. */
+export function shapeMessage(m) {
+  if (!m) return m;
+  const o = typeof m.toObject === "function" ? m.toObject() : { ...m };
+  o.attachment = cleanAttachment(o.attachment);
+  return o;
+}
+
 /**
  * True only if `room` is a well-formed room id with `userId` as one of the
  * two parties. Exact segment match — not a substring check.
@@ -28,9 +51,14 @@ export function isRoomMember(room, userId) {
 // Returns or creates a room ID for the two users, plus the last 50 messages.
 export const getOrCreateRoom = async (req, res) => {
   try {
-    const myId = String(req.user.userId);
-    const otherId = String(req.params.otherUserId);
+    const myId      = String(req.user.userId);
+    const otherId   = String(req.params.otherUserId);
 
+    // The app used to pass a room id ("room_a_b") here from the Messages
+    // list; that built a nonexistent room and every send then failed.
+    if (!isObjectId(otherId)) {
+      return res.status(400).json({ message: "Invalid user", code: "BAD_USER_ID" });
+    }
     if (myId === otherId) {
       return res.status(400).json({ message: "Cannot chat with yourself" });
     }
@@ -38,26 +66,27 @@ export const getOrCreateRoom = async (req, res) => {
     const room = buildRoomId(myId, otherId);
 
     // Fetch recent messages (newest first, then reverse for display)
-    const messages = await Message.find({
-      room,
-      deletedFor: { $ne: myId }, // exclude messages I deleted for myself
-      deleted: false,
-    })
+    const messages = await Message
+      .find({
+        room,
+        deletedFor: { $ne: myId },   // exclude messages I deleted for myself
+        deleted:    false,
+      })
       .sort({ createdAt: -1 })
       .limit(50)
-      .populate("sender", "username profilePicture")
+      .populate("sender",   "username profilePicture")
       .populate("receiver", "username profilePicture")
       .lean();
 
     // Mark unread messages (sent by other user) as read
     await Message.updateMany(
       { room, receiver: myId, readBy: { $ne: myId } },
-      { $addToSet: { readBy: myId } },
+      { $addToSet: { readBy: myId } }
     );
 
     res.status(200).json({
       room,
-      messages: messages.reverse(),
+      messages: messages.reverse().map(shapeMessage),
     });
   } catch (error) {
     console.error("getOrCreateRoom error:", error);
@@ -76,18 +105,15 @@ export const getConversations = async (req, res) => {
     const conversations = await Message.aggregate([
       {
         $match: {
-          $or: [
-            { sender: new mongoose.Types.ObjectId(myId) },
-            { receiver: new mongoose.Types.ObjectId(myId) },
-          ],
-          deleted: false,
+          $or: [{ sender: new mongoose.Types.ObjectId(myId) }, { receiver: new mongoose.Types.ObjectId(myId) }],
+          deleted:    false,
           deletedFor: { $ne: myId },
         },
       },
       { $sort: { createdAt: -1 } },
       {
         $group: {
-          _id: "$room",
+          _id:         "$room",
           lastMessage: { $first: "$$ROOT" },
           unread: {
             $sum: {
@@ -111,19 +137,28 @@ export const getConversations = async (req, res) => {
 
     // Populate sender/receiver on the last message
     await Message.populate(conversations, [
-      {
-        path: "lastMessage.sender",
-        select: "username profilePicture",
-        model: "User",
-      },
-      {
-        path: "lastMessage.receiver",
-        select: "username profilePicture",
-        model: "User",
-      },
+      { path: "lastMessage.sender",   select: "username profilePicture", model: "User" },
+      { path: "lastMessage.receiver", select: "username profilePicture", model: "User" },
     ]);
 
-    res.status(200).json({ conversations });
+    // Add what list screens actually need, so clients don't have to work
+    // out "the other person" themselves: otherUser, unreadCount, updatedAt.
+    const shaped = conversations.map((c) => {
+      const lm = c.lastMessage ?? {};
+      const senderId = String(lm.sender?._id ?? lm.sender ?? "");
+      const other = senderId === myId ? lm.receiver : lm.sender;
+      return {
+        ...c,
+        lastMessage: shapeMessage(lm),
+        otherUser: other && typeof other === "object"
+          ? { _id: String(other._id), username: other.username ?? "User", profilePicture: other.profilePicture ?? "" }
+          : null,
+        unreadCount: c.unread ?? 0,
+        updatedAt: lm.createdAt,
+      };
+    });
+
+    res.status(200).json({ conversations: shaped });
   } catch (error) {
     console.error("getConversations error:", error);
     res.status(500).json({ message: "Failed to load conversations" });
@@ -134,34 +169,38 @@ export const getConversations = async (req, res) => {
 // Paginated message history for a room (cursor-based).
 export const getRoomMessages = async (req, res) => {
   try {
-    const myId = String(req.user.userId);
+    const myId    = String(req.user.userId);
     const { room } = req.params;
-    const before = req.query.before; // ISO timestamp cursor
+    const before  = req.query.before;   // ISO timestamp cursor
 
     // Room ids are two user ids, and user ids are public on every ad. This
     // check is what stops anyone reading anyone else's conversation.
     if (!isRoomMember(room, myId)) {
       return res.status(403).json({ message: "Not your conversation" });
     }
-    const limit = Math.min(Number(req.query.limit ?? 30), 100);
+    const limit   = Math.min(Number(req.query.limit ?? 30), 100);
 
     const filter = {
       room,
       deletedFor: { $ne: myId },
-      deleted: false,
+      deleted:    false,
     };
-    if (before) filter.createdAt = { $lt: new Date(before) };
+    if (before) {
+      const d = new Date(String(before));
+      if (!isNaN(d.getTime())) filter.createdAt = { $lt: d };
+    }
 
-    const messages = await Message.find(filter)
+    const messages = await Message
+      .find(filter)
       .sort({ createdAt: -1 })
       .limit(limit)
-      .populate("sender", "username profilePicture")
+      .populate("sender",   "username profilePicture")
       .populate("receiver", "username profilePicture")
       .lean();
 
     res.status(200).json({
-      messages: messages.reverse(),
-      hasMore: messages.length === limit,
+      messages:  messages.reverse().map(shapeMessage),
+      hasMore:   messages.length === limit,
     });
   } catch (error) {
     console.error("getRoomMessages error:", error);
@@ -179,7 +218,7 @@ export const deleteConversation = async (req, res) => {
     }
     await Message.updateMany(
       { room: req.params.room },
-      { $addToSet: { deletedFor: myId } },
+      { $addToSet: { deletedFor: myId } }
     );
     res.status(200).json({ message: "Conversation cleared" });
   } catch (error) {
@@ -192,11 +231,11 @@ export const deleteConversation = async (req, res) => {
 // Total unread message count across all conversations.
 export const getUnreadCount = async (req, res) => {
   try {
-    const myId = String(req.user.userId);
+    const myId  = String(req.user.userId);
     const count = await Message.countDocuments({
-      receiver: new mongoose.Types.ObjectId(myId),
-      readBy: { $ne: myId },
-      deleted: false,
+      receiver:   new mongoose.Types.ObjectId(myId),
+      readBy:     { $ne: myId },
+      deleted:    false,
       deletedFor: { $ne: myId },
     });
     res.status(200).json({ unread: count });

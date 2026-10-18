@@ -23,7 +23,7 @@ export const requireAdmin = async (req, res, next) => {
       return res.status(401).json({ message: "Not authenticated" });
     }
 
-    const user = await User.findById(userId).select("email role").lean();
+    const user = await User.findById(userId).select("email role twoFactor.enabled").lean();
     if (!user) {
       return res.status(401).json({ message: "User not found" });
     }
@@ -36,6 +36,14 @@ export const requireAdmin = async (req, res, next) => {
     }
 
     // Attach full user so admin controllers can use it without another lookup
+    // Optional hard requirement: set ADMIN_2FA_REQUIRED=true on Render once
+    // every admin has turned on Google Authenticator.
+    if (process.env.ADMIN_2FA_REQUIRED === "true" && !user.twoFactor?.enabled) {
+      return res.status(403).json({
+        message: "Admins must turn on two-factor authentication (Account → Security).",
+        code: "ADMIN_2FA_REQUIRED",
+      });
+    }
     req.adminUser = user;
     // Controllers still read req.user.role. Use the DB answer, not the
     // up-to-24h-old role baked into the JWT.

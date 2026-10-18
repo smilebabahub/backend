@@ -1,4 +1,5 @@
 // controllers/adminController.js
+import { escapeRegex } from "../lib/sanitize.js";
 import User       from "../models/user.js";
 import Purchase   from "../models/purchaseModel.js";
 import Marketer   from "../models/marketerModel.js";
@@ -122,9 +123,9 @@ export const getUsers = async (req, res) => {
     if (country) filter.country = country;
     if (search) {
       filter.$or = [
-        { username: { $regex: search, $options: "i" } },
-        { email:    { $regex: search, $options: "i" } },
-        { phone:    { $regex: search, $options: "i" } },
+        { username: { $regex: escapeRegex(search), $options: "i" } },
+        { email:    { $regex: escapeRegex(search), $options: "i" } },
+        { phone:    { $regex: escapeRegex(search), $options: "i" } },
       ];
     }
 
@@ -234,8 +235,8 @@ export const getSubscriptions = async (req, res) => {
     if (search) {
       const matchedUsers = await User.find({
         $or: [
-          { username: { $regex: search, $options: "i" } },
-          { email:    { $regex: search, $options: "i" } },
+          { username: { $regex: escapeRegex(search), $options: "i" } },
+          { email:    { $regex: escapeRegex(search), $options: "i" } },
         ],
       }).select("_id").lean();
       filter.user = { $in: matchedUsers.map((u) => u._id) };
@@ -284,9 +285,9 @@ export const getMarketers = async (req, res) => {
     const filter = {};
     if (search) {
       filter.$or = [
-        { name:         { $regex: search, $options: "i" } },
-        { email:        { $regex: search, $options: "i" } },
-        { referralCode: { $regex: search, $options: "i" } },
+        { name:         { $regex: escapeRegex(search), $options: "i" } },
+        { email:        { $regex: escapeRegex(search), $options: "i" } },
+        { referralCode: { $regex: escapeRegex(search), $options: "i" } },
       ];
     }
 
@@ -361,8 +362,8 @@ export const getAds = async (req, res) => {
     if (boosted === "true") filter["boost.isBoosted"] = true;
     if (search) {
       filter.$or = [
-        { title:       { $regex: search, $options: "i" } },
-        { description: { $regex: search, $options: "i" } },
+        { title:       { $regex: escapeRegex(search), $options: "i" } },
+        { description: { $regex: escapeRegex(search), $options: "i" } },
       ];
     }
 

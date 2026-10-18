@@ -1,3 +1,7 @@
 .env
 /node_modules
 /Hardening.md
+
+
+
+In the Flutterwave dashboard, set the webhook URL to https://smilebababackend-vvok.onrender.com/smilebaba/payments/flutterwave/webhook

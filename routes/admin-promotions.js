@@ -14,6 +14,7 @@
 // Every other file in the codebase that mutates on behalf of an admin
 // should follow the same pattern.
 
+import { escapeRegex } from "../lib/sanitize.js";
 import express from "express";
 import Promotion from "../models/promotion.js";
 import { authenticate } from "../middleware/authMiddleWare.js";
@@ -60,11 +61,11 @@ router.get("/", async (req, res) => {
     if (req.query.tier) baseFilter.tier = req.query.tier;
     if (req.query.search) {
       baseFilter.$or = [
-        { businessName: { $regex: req.query.search, $options: "i" } },
-        { title: { $regex: req.query.search, $options: "i" } },
-        { contactName: { $regex: req.query.search, $options: "i" } },
-        { contactEmail: { $regex: req.query.search, $options: "i" } },
-        { paymentRef: { $regex: req.query.search, $options: "i" } },
+        { businessName: { $regex: escapeRegex(req.query.search), $options: "i" } },
+        { title: { $regex: escapeRegex(req.query.search), $options: "i" } },
+        { contactName: { $regex: escapeRegex(req.query.search), $options: "i" } },
+        { contactEmail: { $regex: escapeRegex(req.query.search), $options: "i" } },
+        { paymentRef: { $regex: escapeRegex(req.query.search), $options: "i" } },
       ];
     }
 
@@ -91,7 +92,7 @@ router.get("/", async (req, res) => {
     });
   } catch (err) {
     console.error("[admin/promotions GET]", err);
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 });
 
@@ -102,7 +103,7 @@ router.get("/overview", async (_req, res) => {
   try {
     res.json(await getOverviewStats());
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 });
 
@@ -292,7 +293,7 @@ router.post("/", async (req, res) => {
     res.status(201).json({ promotion });
   } catch (err) {
     console.error("[admin/promotions POST]", err);
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 });
 
@@ -312,7 +313,7 @@ router.get("/:id", async (req, res) => {
     if (!promo) return res.status(404).json({ message: "Not found" });
     res.json({ promotion: promo });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 });
 
@@ -468,7 +469,7 @@ router.patch("/:id", async (req, res) => {
     res.json({ promotion: updated, message: `Applied "${action}"` });
   } catch (err) {
     console.error("[admin/promotions PATCH]", err);
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 });
 

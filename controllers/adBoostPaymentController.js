@@ -28,6 +28,22 @@ import { sendBoostEmails, sendBoostReceipt } from "../lib/emailService.js";
 
 // ── Activate boost on an ad ────────────────────────────────────────────────
 async function activateAdBoost({ adId, tier, txRef, payment }) {
+  // One payment = one boost. Without this claim, re-opening the verify URL
+  // (or verify + webhook together) re-extended the boost from "now" each
+  // time — a free boost for anyone who kept a transaction id.
+  if (!txRef) throw new Error("activateAdBoost: txRef required");
+  try {
+    const prev = await Purchase.findOneAndUpdate(
+      { txRef, status: { $ne: "successful" } },
+      { $set: { status: "successful", type: "boost" }, $setOnInsert: { txRef } },
+      { upsert: true, new: false },
+    ).lean();
+    if (prev?.status === "successful") return { already: true };
+  } catch (e) {
+    if (e?.code === 11000) return { already: true };
+    throw e;
+  }
+
   const days = BOOST_DURATION_DAYS[tier] ?? 7;
   const now = new Date();
   const boostedUntil = new Date(now.getTime() + days * 86400000);
@@ -225,6 +241,15 @@ export const verifyBoostPayment = async (req, res) => {
     const { transaction_id, returnUrl } = req.query;
     const countryCode = req.countryCode;
     const frontend = FRONTEND();
+    // ?format=json → the website's /payment-success page calls this with
+    // axios and wants an answer, not a redirect. Browser redirects from
+    // Flutterwave still get the old behaviour.
+    const wantsJson = req.query.format === "json";
+    const fail = (reason, status = 400) =>
+      wantsJson
+        ? res.status(status).json({ status: "failed", reason })
+        : res.redirect(`${frontend}/payment-failed?reason=${reason}&type=boost`);
+    if (!transaction_id) return fail("missing_transaction");
 
     const payment = await verifyGatewayPayment({
       countryCode,
@@ -243,9 +268,7 @@ export const verifyBoostPayment = async (req, res) => {
     );
 
     if (payment.status !== "successful") {
-      return res.redirect(
-        `${frontend}/payment-failed?reason=not_successful&type=boost`,
-      );
+      return fail("not_successful");
     }
 
     const meta = payment.meta ?? {};
@@ -253,9 +276,7 @@ export const verifyBoostPayment = async (req, res) => {
 
     if (!adId || !tier) {
       console.error("[verifyBoostPayment] missing meta:", meta);
-      return res.redirect(
-        `${frontend}/payment-failed?reason=missing_meta&type=boost`,
-      );
+      return fail("missing_meta");
     }
 
     const currency = payment.currency;
@@ -265,7 +286,7 @@ export const verifyBoostPayment = async (req, res) => {
     // Only reject genuine underpayments > 5%.
     const diff = payment.amount - expectedAmount;
     const pctDiff = expectedAmount > 0 ? Math.abs(diff) / expectedAmount : 1;
-    if (!expectedAmount || (diff < 0 && pctDiff > 0.05)) {
+    if (!expectedAmount || (diff < 0 && pctDiff > 0.01)) {
       console.error("[verifyBoostPayment] amount mismatch", {
         expected: expectedAmount,
         got: payment.amount,
@@ -273,12 +294,16 @@ export const verifyBoostPayment = async (req, res) => {
         pctDiff,
         tier,
       });
-      return res.redirect(
-        `${frontend}/payment-failed?reason=amount_mismatch&type=boost`,
-      );
+      return fail("amount_mismatch");
     }
 
-    await activateAdBoost({ adId, tier, txRef: payment.tx_ref, payment });
+    // The signed-in user must own the boosted ad (meta.userId is set at
+    // initialize). Stops someone verifying another vendor's transaction.
+    if (userId && req.user?.userId && String(userId) !== String(req.user.userId)) {
+      return fail("not_your_payment", 403);
+    }
+
+    const activation = await activateAdBoost({ adId, tier, txRef: payment.tx_ref, payment });
 
     // Bust admin overview + feed caches so the boost shows up immediately
     try {
@@ -312,10 +337,17 @@ export const verifyBoostPayment = async (req, res) => {
     }
     if (!destination.startsWith("/")) destination = `/${destination}`;
 
+    if (wantsJson) {
+      return res.json({ status: "boosted", adId, tier, already: !!activation?.already });
+    }
+    if (destination.startsWith("//")) destination = `/ads/${adId}`;
     return res.redirect(`${frontend}${destination}?boosted=1`);
   } catch (error) {
-    console.error("verifyBoostPayment error:", error);
-    res.redirect(`${frontend}/payment-failed?reason=server_error&type=boost`);
+    console.error("verifyBoostPayment error:", error.response?.data?.message ?? error.message);
+    if (req.query.format === "json") {
+      return res.status(500).json({ status: "failed", reason: "server_error" });
+    }
+    res.redirect(`${FRONTEND()}/payment-failed?reason=server_error&type=boost`);
   }
 };
 
@@ -333,7 +365,12 @@ export const boostPaymentWebhook = async (req, res) => {
       return res.status(401).end();
     }
 
-    const payload = req.body;
+    // These URLs get the RAW body (express.raw in index.js), so req.body is a
+    // Buffer here. Reading .event off a Buffer gave undefined and every
+    // webhook was silently ignored — parse it first.
+    const payload = Buffer.isBuffer(req.body)
+      ? JSON.parse(req.body.toString("utf8"))
+      : req.body;
     const isCompleted =
       payload.event === "charge.completed" ||
       payload.event === "charge.success";

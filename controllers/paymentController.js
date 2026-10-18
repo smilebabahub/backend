@@ -89,23 +89,40 @@ async function activateSubscription({
   marketerId,
   freeActivation = false, // true when amount === 0 — skip commission
 }) {
-  // Check if this txRef was already processed (idempotency guard)
-  const existing = await Purchase.findOne({
-    txRef,
-    status: "successful",
-  }).lean();
-  if (existing) {
-    console.log(
-      `[activateSubscription] txRef ${txRef} already processed — skipping`,
-    );
-    return existing.periodEnd;
+  // ── Atomic idempotency claim ────────────────────────────────────────
+  // Verify (browser redirect) and the webhook usually arrive within a
+  // second of each other. The old "findOne then do the work" let both
+  // through. Flipping the Purchase to "successful" in ONE operation means
+  // exactly one caller wins; txRef has a unique index, so a racing insert
+  // throws E11000 and lands in the catch as "already processed".
+  if (!txRef) throw new Error("activateSubscription: txRef required");
+  let previous;
+  try {
+    previous = await Purchase.findOneAndUpdate(
+      { txRef, status: { $ne: "successful" } },
+      { $set: { status: "successful", user: userId, type: "subscription" }, $setOnInsert: { txRef } },
+      { upsert: true, new: false },
+    ).lean();
+  } catch (e) {
+    if (e?.code === 11000) {
+      const done = await Purchase.findOne({ txRef }).lean();
+      console.log(`[activateSubscription] txRef ${txRef} already processed — skipping`);
+      return done?.periodEnd;
+    }
+    throw e;
   }
+  if (previous?.status === "successful") return previous.periodEnd; // defensive
 
   const now = new Date();
+  // Renewing early used to throw away the days left; extend from the
+  // current expiry when it's still in the future.
+  const current = await User.findById(userId).select("subscription.expiresAt").lean();
+  const curExp = current?.subscription?.expiresAt ? new Date(current.subscription.expiresAt) : null;
+  const base = curExp && curExp > now ? curExp : now;
   const expiresAt =
     billingCycle === "monthly"
-      ? new Date(new Date(now).setMonth(now.getMonth() + 1))
-      : new Date(new Date(now).setFullYear(now.getFullYear() + 1));
+      ? new Date(new Date(base).setMonth(base.getMonth() + 1))
+      : new Date(new Date(base).setFullYear(base.getFullYear() + 1));
 
   const title = `${PLAN_NAMES[planId] ?? planId} ${
     billingCycle === "monthly" ? "Monthly" : "Yearly"
@@ -189,12 +206,12 @@ async function activateSubscription({
   // Marketer commission — skip for free plan activations.
   // Commission fires on the first PAID activation only.
   if (marketerId && !freeActivation) {
-    const alreadyCommissioned = await Purchase.findOne({
-      txRef,
-      "commissions.txRef": txRef,
-    }).lean();
-
-    if (!alreadyCommissioned) {
+    // Was: Purchase.findOne({ "commissions.txRef": txRef }) — but
+    // commissions live on the Marketer, so that never matched and every
+    // verify + webhook pair paid the commission twice. The guard is now
+    // inside the update itself: it only matches if this txRef isn't
+    // already in the marketer's commissions.
+    {
       const originalPrice = PRICING[planId][billingCycle][payment.currency];
       const commission = +(originalPrice * REFERRAL_DISCOUNT).toFixed(2);
       const earningsField =
@@ -202,7 +219,9 @@ async function activateSubscription({
       const pendingField =
         payment.currency === "NGN" ? "pendingPayoutNGN" : "pendingPayoutGHS";
 
-      await Marketer.findByIdAndUpdate(marketerId, {
+      const credited = await Marketer.updateOne(
+        { _id: marketerId, "commissions.txRef": { $ne: txRef } },
+        {
         $inc: {
           totalReferrals: 1,
           activeReferrals: 1,
@@ -222,7 +241,13 @@ async function activateSubscription({
             paidOut: false,
           },
         },
-      });
+        },
+      );
+
+      if (credited.modifiedCount === 0) {
+        // Already credited for this txRef — nothing more to do
+        return expiresAt;
+      }
 
       await publish(CHANNELS.statsUpdate, { marketerId: String(marketerId) });
       await Notification.create({
@@ -713,7 +738,7 @@ export const verifyPayment = async (req, res) => {
 
     // Accept: overpaid (FLW fee on top), or within 5% tolerance
     // Reject: underpaid by more than 5%
-    if (diff < 0 && pctDiff > 0.05) {
+    if (diff < 0 && pctDiff > 0.01) {
       console.error("[verifyPayment] underpayment detected", {
         paid: payment.amount,
         expected: expectedAmount,
@@ -765,24 +790,37 @@ export const verifyPayment = async (req, res) => {
       expiresAt,
     }).catch(() => {});
 
-    const destination = returnUrl
-      ? decodeURIComponent(returnUrl)
-      : "/vendor/dashboard";
+    const destination = safeReturnPath(returnUrl, "/vendor/dashboard");
+    const sep = destination.includes("?") ? "&" : "?";
     res.redirect(
-      `${process.env.NEXT_PUBLIC_APP_URL}${destination}?subscribed=1`,
+      `${process.env.NEXT_PUBLIC_APP_URL}${destination}${sep}subscribed=1`,
     );
   } catch (error) {
     console.error("verifyPayment error:", error);
     // Try to log this server error as a failed purchase if we have params
-    try {
-      const { transaction_id } = require === undefined ? {} : {};
-      // Best-effort — if we crash here we can't do much
-    } catch {}
     res.redirect(
       `${process.env.NEXT_PUBLIC_APP_URL}/payment-failed?reason=server_error`,
     );
   }
 };
+
+/**
+ * Only same-site paths. returnUrl comes from the query string, and
+ * "https://smilebabahub.com" + "@evil.com" is a link to evil.com — an
+ * open redirect that phishing pages love ("you've been charged, log in").
+ */
+function safeReturnPath(raw, fallback) {
+  let p = "";
+  try {
+    p = decodeURIComponent(String(raw ?? ""));
+  } catch {
+    return fallback;
+  }
+  if (!p.startsWith("/") || p.startsWith("//") || p.includes("\\") || /[\r\n]/.test(p)) {
+    return fallback;
+  }
+  return p.slice(0, 300);
+}
 
 // ── WEBHOOK (Flutterwave server-side confirmation) ────────────────────────────
 export const paymentWebhook = async (req, res) => {
@@ -798,7 +836,12 @@ export const paymentWebhook = async (req, res) => {
       return res.status(401).end();
     }
 
-    const payload = req.body;
+    // These URLs get the RAW body (express.raw in index.js), so req.body is a
+    // Buffer here. Reading .event off a Buffer gave undefined and every
+    // webhook was silently ignored — parse it first.
+    const payload = Buffer.isBuffer(req.body)
+      ? JSON.parse(req.body.toString("utf8"))
+      : req.body;
     const isCompleted =
       payload.event === "charge.completed" ||
       payload.event === "charge.success";
@@ -842,7 +885,7 @@ export const paymentWebhook = async (req, res) => {
       const wPctDiff = expected > 0 ? wAbsDiff / expected : 1;
 
       // Reject only if underpaid by more than 5%
-      if (wDiff < 0 && wPctDiff > 0.05) {
+      if (wDiff < 0 && wPctDiff > 0.01) {
         console.error("[paymentWebhook] underpayment", {
           paid: amount,
           expected,

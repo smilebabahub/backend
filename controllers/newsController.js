@@ -203,10 +203,15 @@ export const createNews = async (req, res) => {
 // ── Admin: PATCH /admin/news/:id ──────────────────────────────────────────
 export const updateNews = async (req, res) => {
   try {
-    const updates = { ...req.body };
-    delete updates._id;
-    delete updates.author;
-    delete updates.views;
+    // Whitelist — spreading req.body let any field (author, views,
+    // publishedAt, createdAt…) be overwritten.
+    const ALLOWED = [
+      "title", "slug", "excerpt", "content", "category", "coverImage",
+      "coverEmoji", "coverBg", "country", "tags", "status", "authorName",
+      "metaTitle", "metaDescription", "metaKeywords",
+    ];
+    const updates = {};
+    for (const k of ALLOWED) if (req.body?.[k] !== undefined) updates[k] = req.body[k];
 
     // If publishing for the first time, set publishedAt
     if (updates.status === "published") {

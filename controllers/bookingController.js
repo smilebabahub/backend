@@ -50,10 +50,13 @@ import Ad from "../models/adModel.js";
 import User from "../models/user.js";
 import VendorLedger from "../models/vendorLedger.js";
 import { sendSMS } from "../lib/smsService.js";
+import mongoose from "mongoose";
 import {
   initializeGatewayPayment,
   verifyGatewayPayment,
   verifyWebhookSignature,
+  paymentMatches,
+  createRefund,
 } from "../lib/paymentGateway.js";
 import { notify } from "../lib/notify.js";
 
@@ -63,6 +66,34 @@ const sym = (c) => (c === "NGN" ? "₦" : "₵");
 
 /** Statuses that actually hold a date range against a property. */
 const HOLDING = ["pending", "paid", "confirmed", "checked_in"];
+const PAID_HOLDING = ["paid", "confirmed", "checked_in"];
+
+/** How long an unpaid booking keeps its dates. */
+const HOLD_MS = 30 * 60 * 1000;
+
+/**
+ * Mongo filter for "this booking is currently holding its dates":
+ * anything paid, or pending with a live hold. Pending bookings created
+ * before holdUntil existed fall back to createdAt + 30 min.
+ */
+function holdingClause(now = new Date()) {
+  return {
+    $or: [
+      { status: { $in: PAID_HOLDING } },
+      { status: "pending", holdUntil: { $gt: now } },
+      {
+        status: "pending",
+        holdUntil: { $exists: false },
+        createdAt: { $gt: new Date(now.getTime() - HOLD_MS) },
+      },
+    ],
+  };
+}
+
+/** Every tx_ref we've ever issued for this booking starts with this. */
+const stayRefPrefix = (bookingId) => `smilebaba-stay-${bookingId}-`;
+
+const isObjectId = (v) => mongoose.Types.ObjectId.isValid(String(v ?? ""));
 
 // ═══════════════════════════════════════════════════════════════════════
 // DATE HELPERS
@@ -160,10 +191,10 @@ function priceStay({ ad, checkIn, checkOut, guests = 1 }) {
  * other starts. Equal boundaries don't clash — one guest checking out on
  * the 5th and another checking in on the 5th is fine.
  */
-async function checkAvailability({ adId, checkIn, checkOut, excludeId }) {
+async function checkAvailability({ adId, checkIn, checkOut, excludeId, paidOnly = false }) {
   const filter = {
     ad: adId,
-    status: { $in: HOLDING },
+    ...(paidOnly ? { status: { $in: PAID_HOLDING } } : holdingClause()),
     checkIn: { $lt: startOfDay(checkOut) },
     checkOut: { $gt: startOfDay(checkIn) },
   };
@@ -352,9 +383,12 @@ export const getVendorBookings = async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════
 export const getAvailability = async (req, res) => {
   try {
+    if (!isObjectId(req.params.adId)) {
+      return res.status(400).json({ message: "Invalid listing id" });
+    }
     const filter = {
       ad: req.params.adId,
-      status: { $in: HOLDING },
+      ...holdingClause(),
       checkOut: { $gte: startOfDay(new Date()) },
     };
 
@@ -420,6 +454,9 @@ export const createBooking = async (req, res) => {
         message: "Property, check-in and check-out are required.",
       });
     }
+    if (!isObjectId(adId)) {
+      return res.status(400).json({ message: "Invalid listing id" });
+    }
 
     const ad = await Ad.findById(adId)
       .populate("postedBy", "username storeName phone flwSubaccountId")
@@ -471,8 +508,9 @@ export const createBooking = async (req, res) => {
       guest: guestId,
       vendor: ad.postedBy._id,
       ad: adId,
-      propertyName: propertyName ?? ad.title,
-      propertyType: propertyType ?? "apartment",
+      // Never trust client-sent display strings for something hosts see
+      propertyName: String(ad.title ?? propertyName ?? "Stay").slice(0, 200),
+      propertyType: String(propertyType ?? "apartment").slice(0, 40),
 
       checkIn: stay.checkIn,
       checkOut: stay.checkOut,
@@ -487,6 +525,7 @@ export const createBooking = async (req, res) => {
       vendorPayout: stay.vendorPayout,
 
       status: "pending",
+      holdUntil: new Date(Date.now() + HOLD_MS),
       escrowStatus: "held",
       // Cancel free until the host confirms; after that it's their call
       refundPolicy: { type: "before_confirm" },
@@ -586,8 +625,9 @@ export const initBookingPayment = async (req, res) => {
       .select("email username phone whatsapp")
       .lean();
 
-    const tx_ref = `smilebaba-stay-${booking._id}-${Date.now()}`;
+    const tx_ref = `${stayRefPrefix(booking._id)}${Date.now()}`;
     booking.flwTxRef = tx_ref;
+    booking.holdUntil = new Date(Date.now() + HOLD_MS); // fresh 30 min to pay
     await booking.save();
 
     const frontendBase = (
@@ -602,7 +642,8 @@ export const initBookingPayment = async (req, res) => {
         tx_ref,
         amount: booking.totalPrice,
         currency: booking.currency,
-        redirect_url: `${frontendBase}/bookings/complete?ref=${tx_ref}`,
+        // The website page /bookings/complete verifies and shows the result
+        redirect_url: `${frontendBase}/bookings/complete?bookingId=${booking._id}`,
         customer: {
           email: guest?.email ?? "guest@smilebabahub.com",
           name: guest?.username ?? "SmileBaba guest",
@@ -645,12 +686,21 @@ export const initBookingPayment = async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════
 export const verifyBookingPayment = async (req, res) => {
   try {
-    const { bookingId, transaction_id } = req.body;
-    if (!bookingId) {
-      return res.status(400).json({ message: "bookingId is required" });
-    }
+    // Accept every name the clients have used: bookingId, or the tx_ref
+    // (ref / txRef / tx_ref), plus Flutterwave's transaction_id / transactionId.
+    const b = req.body ?? {};
+    const bookingId = b.bookingId;
+    const txRef = b.txRef ?? b.tx_ref ?? b.ref;
+    const transactionId = b.transaction_id ?? b.transactionId;
 
-    const booking = await Booking.findById(bookingId);
+    let booking = null;
+    if (bookingId && isObjectId(bookingId)) {
+      booking = await Booking.findById(bookingId);
+    } else if (typeof txRef === "string" && txRef.startsWith("smilebaba-stay-")) {
+      booking = await Booking.findOne({ flwTxRef: txRef });
+    } else {
+      return res.status(400).json({ message: "bookingId or txRef is required" });
+    }
     if (!booking) return res.status(404).json({ message: "Booking not found" });
 
     if (String(booking.guest) !== String(req.user.userId)) {
@@ -658,8 +708,9 @@ export const verifyBookingPayment = async (req, res) => {
     }
 
     if (booking.status !== "pending") {
+      const settled = ["paid", "confirmed", "checked_in", "checked_out"].includes(booking.status);
       return res.status(200).json({
-        status: "paid",
+        status: settled ? "paid" : booking.status,
         booking: serialise(booking),
       });
     }
@@ -668,14 +719,13 @@ export const verifyBookingPayment = async (req, res) => {
     try {
       payment = await verifyGatewayPayment({
         countryCode: booking.currency === "NGN" ? "NG" : "GH",
-        transactionId: transaction_id ?? booking.flwTxRef,
+        // tx_ref works now too (verify_by_reference), so an app that closed
+        // the browser before Flutterwave added transaction_id still settles
+        transactionId: transactionId ?? booking.flwTxRef,
       });
     } catch (e) {
-      console.warn("[verifyBookingPayment] lookup failed:", e.message);
-      return res.status(200).json({
-        status: "pending",
-        booking: serialise(booking),
-      });
+      console.warn("[verifyBookingPayment] lookup failed:", e.response?.data?.message ?? e.message);
+      return res.status(200).json({ status: "pending", booking: serialise(booking) });
     }
 
     if (payment?.status !== "successful") {
@@ -685,21 +735,16 @@ export const verifyBookingPayment = async (req, res) => {
       });
     }
 
-    const diff = Number(payment.amount) - booking.totalPrice;
-    if (diff < 0 && Math.abs(diff) / booking.totalPrice > 0.05) {
-      console.error("[verifyBookingPayment] underpayment", {
-        paid: payment.amount,
-        expected: booking.totalPrice,
-      });
-      return res.status(400).json({
-        message: "Payment amount doesn't match this booking",
-      });
+    const result = await settleBookingPayment({ booking, payment, source: "verify" });
+    if (!result.ok) {
+      return res.status(400).json({ message: result.message, code: result.code });
     }
 
-    await markBookingPaid({ booking, payment });
-
-    const fresh = await Booking.findById(bookingId).lean();
-    res.status(200).json({ status: "paid", booking: serialise(fresh) });
+    const fresh = await Booking.findById(booking._id).lean();
+    res.status(200).json({
+      status: fresh.status === "pending" ? "pending" : fresh.status === "cancelled" ? "refunded" : "paid",
+      booking: serialise(fresh),
+    });
   } catch (err) {
     console.error("verifyBookingPayment error:", err);
     res.status(500).json({ message: "Verification failed" });
@@ -723,10 +768,8 @@ export const bookingWebhook = async (req, res) => {
       : req.body;
 
     const ok =
-      (payload.event === "charge.completed" ||
-        payload.event === "charge.success") &&
-      (payload.data?.status === "successful" ||
-        payload.data?.status === "success");
+      (payload?.event === "charge.completed" || payload?.event === "charge.success") &&
+      (payload.data?.status === "successful" || payload.data?.status === "success");
     if (!ok) return res.status(200).end();
 
     const data = payload.data;
@@ -735,32 +778,32 @@ export const bookingWebhook = async (req, res) => {
       ? rawMeta.reduce((acc, i) => ({ ...acc, [i.metaname]: i.metavalue }), {})
       : rawMeta;
 
-    if (meta.purpose !== "booking" || !meta.bookingId) {
+    if (meta.purpose !== "booking" || !isObjectId(meta.bookingId)) {
       return res.status(200).end();
     }
 
     const booking = await Booking.findById(meta.bookingId);
     if (!booking || booking.status !== "pending") return res.status(200).end();
 
-    const amount = Number(data.charged_amount ?? data.amount);
-    const diff = amount - booking.totalPrice;
-    if (diff < 0 && Math.abs(diff) / booking.totalPrice > 0.05) {
-      console.error("[bookingWebhook] underpayment", {
-        paid: amount,
-        expected: booking.totalPrice,
+    // Don't take the webhook body's word for the amount — ask Flutterwave.
+    let payment;
+    try {
+      payment = await verifyGatewayPayment({
+        countryCode: booking.currency === "NGN" ? "NG" : "GH",
+        transactionId: data.id ?? data.tx_ref,
       });
-      return res.status(200).end();
+    } catch (e) {
+      console.error("[bookingWebhook] re-verify failed:", e.message);
+      return res.status(500).end(); // let Flutterwave retry later
     }
 
-    await markBookingPaid({
-      booking,
-      payment: { id: data.id, amount, currency: data.currency },
-    });
+    const result = await settleBookingPayment({ booking, payment, source: "webhook" });
+    if (!result.ok) console.error("[bookingWebhook] not settled:", result.code, result.message);
 
     res.status(200).end();
   } catch (err) {
     console.error("bookingWebhook error:", err);
-    res.status(200).end(); // never trigger a retry loop
+    res.status(200).end(); // never trigger a retry loop on our own bugs
   }
 };
 
@@ -782,9 +825,21 @@ export const updateBookingStatus = async (req, res) => {
       return res.status(403).json({ message: "Not authorised" });
     }
 
-    if (booking.status === "pending" && status !== "cancelled") {
+    // Allowed host moves. Before, anything went — a cancelled or refunded
+    // booking could be "confirmed" again, a checked-out one re-opened.
+    const NEXT = {
+      pending: ["cancelled"],
+      paid: ["confirmed", "cancelled"],
+      confirmed: ["checked_in", "cancelled"],
+      checked_in: ["checked_out"],
+    };
+    if (!(NEXT[booking.status] ?? []).includes(status)) {
       return res.status(409).json({
-        message: "This booking hasn't been paid for yet.",
+        message:
+          booking.status === "pending"
+            ? "This booking hasn't been paid for yet."
+            : `A ${booking.status.replace("_", " ")} booking can't be changed to ${status.replace("_", " ")}.`,
+        code: "INVALID_TRANSITION",
       });
     }
 
@@ -802,14 +857,9 @@ export const updateBookingStatus = async (req, res) => {
     if (status === "cancelled") {
       booking.cancelledAt = new Date();
       booking.cancelledBy = "vendor";
+      booking.cancelReason = typeof note === "string" ? note.slice(0, 500) : undefined;
       // Host cancelling always refunds the guest in full
-      if (booking.escrowStatus === "held") {
-        booking.escrowStatus = "refunded";
-        await VendorLedger.updateMany(
-          { booking: booking._id, status: "pending" },
-          { $set: { status: "available", notes: "Reversed — host cancelled" } },
-        );
-      }
+      await refundBookingToGuest(booking, "Host cancelled");
     }
 
     await booking.save();
@@ -951,20 +1001,17 @@ export const cancelBooking = async (req, res) => {
     booking.cancelledBy = "guest";
     addEvent(booking, "cancelled", { actor: "buyer", note: reason });
 
-    if (booking.escrowStatus === "held") {
-      booking.escrowStatus = "refunded";
-      await VendorLedger.updateMany(
-        { booking: booking._id, status: "pending" },
-        { $set: { status: "available", notes: "Reversed — guest cancelled" } },
-      );
-    }
+    booking.cancelReason = typeof reason === "string" ? reason.slice(0, 500) : undefined;
+    await refundBookingToGuest(booking, "Guest cancelled before host confirmed");
 
     await booking.save();
 
     res.status(200).json({
-      message: booking.paidAt
-        ? "Booking cancelled. Your refund is on its way."
-        : "Booking cancelled.",
+      message: !booking.paidAt
+        ? "Booking cancelled."
+        : booking.refundStatus === "processed"
+          ? "Booking cancelled. Your refund is on its way."
+          : "Booking cancelled. Our team will process your refund shortly.",
       booking: serialise(booking),
     });
 
@@ -990,49 +1037,192 @@ export const cancelBooking = async (req, res) => {
 // INTERNAL
 // ═══════════════════════════════════════════════════════════════════════
 
-async function markBookingPaid({ booking, payment }) {
-  if (booking.status !== "pending") return;
+/**
+ * Give a paid guest their money back and take it off the host's pending
+ * balance. Used by guest cancel and host cancel.
+ *
+ * Before: both paths flipped the host's pending ledger entry to
+ * "available" — the HOST could withdraw the money — and no refund was
+ * ever sent to the guest, while the app told them it was "on its way".
+ *
+ * Now: an offsetting -amount entry zeroes the host's pending balance (the
+ * original sale row stays for the audit trail), and Flutterwave's refund
+ * API is called. If the API fails, refundStatus = "failed" and it's logged
+ * loudly for a manual refund from the Flutterwave dashboard.
+ */
+async function refundBookingToGuest(booking, reason) {
+  if (!booking.paidAt || booking.escrowStatus !== "held") return;
 
-  booking.status = "paid";
-  booking.paidAt = new Date();
-  booking.flwTxId = String(payment.id ?? "");
-  addEvent(booking, "paid", { actor: "system" });
+  booking.escrowStatus = "refunded";
+  const sale = await VendorLedger.findOne({ booking: booking._id, type: "sale", status: "pending" }).lean();
+  if (sale) {
+    await VendorLedger.create({
+      vendor: sale.vendor,
+      amount: -Math.abs(sale.amount),
+      currency: sale.currency,
+      booking: booking._id,
+      type: "refund",
+      status: "pending",
+      notes: `Reversed — ${reason}`,
+    });
+  }
+
+  try {
+    await createRefund({
+      countryCode: booking.currency === "NGN" ? "NG" : "GH",
+      flwTxId: booking.flwTxId,
+      amount: booking.totalPrice,
+      reason,
+    });
+    booking.refundStatus = "processed";
+    addEvent(booking, "refunded", { actor: "system" });
+  } catch (e) {
+    booking.refundStatus = "failed";
+    console.error(
+      `[booking refund] FAILED for ${booking._id} (flwTxId ${booking.flwTxId}) — refund manually in Flutterwave:`,
+      e.response?.data?.message ?? e.message,
+    );
+  }
+}
+
+/**
+ * One path for verify AND webhook, so they can't disagree.
+ *  1. The payment must really be for this booking (tx_ref prefix,
+ *     currency, amount ≥ 99% of total).
+ *  2. markBookingPaid claims the booking atomically — only one caller wins.
+ */
+async function settleBookingPayment({ booking, payment, source }) {
+  const ref = String(payment?.tx_ref ?? "");
+  if (ref && !ref.startsWith(stayRefPrefix(booking._id))) {
+    console.error(`[booking ${source}] tx_ref ${ref} is not for booking ${booking._id}`);
+    return { ok: false, code: "WRONG_REFERENCE", message: "That payment isn't for this booking." };
+  }
+  const match = paymentMatches(payment, {
+    txRef: null, // prefix checked above (covers retries with a new ref)
+    amount: booking.totalPrice,
+    currency: booking.currency,
+  });
+  if (!match.ok) {
+    console.error(`[booking ${source}] ${booking._id}: ${match.reason}`);
+    return { ok: false, code: match.code, message: "Payment amount or currency doesn't match this booking." };
+  }
+  await markBookingPaid({ booking, payment });
+  return { ok: true };
+}
+
+async function markBookingPaid({ booking, payment }) {
+  // Atomic claim. Verify and webhook often arrive together; before, both
+  // passed the "still pending?" check and the host got TWO ledger entries.
+  const claimed = await Booking.findOneAndUpdate(
+    { _id: booking._id, status: "pending" },
+    {
+      $set: {
+        status: "paid",
+        paidAt: new Date(),
+        flwTxId: String(payment.id ?? ""),
+      },
+    },
+    { new: true },
+  );
+  if (!claimed) return; // someone else already settled it
+
+  // The hold may have lapsed and someone else paid for these nights in
+  // the meantime. Don't double-book: refund this guest instead.
+  const clash = await checkAvailability({
+    adId: claimed.ad,
+    checkIn: claimed.checkIn,
+    checkOut: claimed.checkOut,
+    excludeId: claimed._id,
+    paidOnly: true,
+  });
+  if (!clash.available) {
+    claimed.status = "cancelled";
+    claimed.cancelledAt = new Date();
+    claimed.cancelledBy = "system";
+    claimed.escrowStatus = "refunded";
+    addEvent(claimed, "cancelled", {
+      actor: "system",
+      note: "Those dates were booked by someone else before your payment arrived. You're being refunded in full.",
+    });
+    try {
+      await createRefund({
+        countryCode: claimed.currency === "NGN" ? "NG" : "GH",
+        flwTxId: claimed.flwTxId,
+        amount: claimed.totalPrice,
+        reason: "Dates no longer available",
+      });
+      claimed.refundStatus = "processed";
+      addEvent(claimed, "refunded", { actor: "system" });
+    } catch (e) {
+      console.error("[markBookingPaid] auto-refund failed — REFUND MANUALLY:", claimed._id, e.message);
+      claimed.refundStatus = "failed";
+    }
+    await claimed.save();
+    notify({
+      userId: claimed.guest,
+      type: "boost_approved",
+      title: "Booking couldn't be completed",
+      message: `The dates at ${claimed.propertyName} were taken before your payment arrived. Your money is being refunded.`,
+      actionUrl: `/bookings/${claimed._id}`,
+      actionLabel: "View booking",
+      dedupeKey: `booking-${claimed._id}-clash-refund`,
+    }).catch(() => {});
+    return;
+  }
+
+  addEvent(claimed, "paid", { actor: "system" });
+  await claimed.save();
 
   await VendorLedger.create({
-    vendor: booking.vendor,
-    amount: booking.vendorPayout ?? 0,
-    currency: booking.currency,
-    booking: booking._id,
+    vendor: claimed.vendor,
+    amount: claimed.vendorPayout ?? 0,
+    currency: claimed.currency,
+    booking: claimed._id,
     type: "sale",
     status: "pending", // becomes available when the guest checks in
-    notes: `Stay at ${booking.propertyName} — pending check-in`,
+    notes: `Stay at ${claimed.propertyName} — pending check-in`,
   });
 
-  await booking.save();
-
   notify({
-    userId: booking.guest,
+    userId: claimed.guest,
     type: "boost_approved",
     title: "Payment received",
-    message: `Your stay at ${booking.propertyName} is booked. We're holding your payment until you check in.`,
-    actionUrl: `/bookings/${booking._id}`,
+    message: `Your stay at ${claimed.propertyName} is booked. We're holding your payment until you check in.`,
+    actionUrl: `/bookings/${claimed._id}`,
     actionLabel: "View booking",
-    dedupeKey: `booking-${booking._id}-paid`,
-    data: { bookingId: String(booking._id) },
+    dedupeKey: `booking-${claimed._id}-paid`,
+    data: { bookingId: String(claimed._id) },
   }).catch(() => {});
 
   notify({
-    userId: booking.vendor,
+    userId: claimed.vendor,
     type: "boost_approved",
     title: "Booking paid",
     message:
-      `${sym(booking.currency)}${booking.totalPrice.toLocaleString()} paid for ` +
-      `${fmtDate(booking.checkIn)}–${fmtDate(booking.checkOut)}. Confirm the booking.`,
+      `${sym(claimed.currency)}${claimed.totalPrice.toLocaleString()} paid for ` +
+      `${fmtDate(claimed.checkIn)}–${fmtDate(claimed.checkOut)}. Confirm the booking.`,
     actionUrl: "/vendor/bookings",
     actionLabel: "Confirm booking",
-    dedupeKey: `booking-${booking._id}-vendor-paid`,
-    data: { bookingId: String(booking._id) },
+    dedupeKey: `booking-${claimed._id}-vendor-paid`,
+    data: { bookingId: String(claimed._id) },
   }).catch(() => {});
+}
+
+/** Cancels unpaid bookings whose hold lapsed over a day ago. Called by cron. */
+export async function expireStaleBookings() {
+  const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const stale = await Booking.find({
+    status: "pending",
+    $or: [{ holdUntil: { $lt: cutoff } }, { holdUntil: { $exists: false }, createdAt: { $lt: cutoff } }],
+  }).limit(500);
+  for (const b of stale) {
+    b.status = "cancelled";
+    b.cancelledAt = new Date();
+    b.cancelledBy = "system";
+    addEvent(b, "cancelled", { actor: "system", note: "Not paid in time — the dates were released." });
+    await b.save().catch((e) => console.error("[expireStaleBookings]", b._id, e.message));
+  }
+  if (stale.length) console.log(`[cron] expired ${stale.length} unpaid booking(s)`);
 }
 
 async function releaseEscrow({ booking, actor }) {

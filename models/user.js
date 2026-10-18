@@ -311,6 +311,21 @@ const userSchema = new Schema(
     // Bumped on password reset/change. Every JWT carries it ("tv"); a token
     // with an older version is rejected everywhere (see lib/authToken.js).
     tokenVersion: { type: Number, default: 0 },
+
+    // ── Two-factor (Google Authenticator / TOTP) ─────────────────────────────
+    // Secrets are AES-256-GCM encrypted (lib/totp.js) and never selected by
+    // default, so no serializer or list query can leak them by accident.
+    twoFactor: {
+      enabled: { type: Boolean, default: false },
+      enabledAt: Date,
+      secretEnc: { type: String, select: false },
+      pendingSecretEnc: { type: String, select: false }, // between setup and enable
+      pendingCreatedAt: { type: Date, select: false },
+      backupCodes: { type: [String], select: false }, // SHA-256 hashes, single use
+      lastUsedStep: { type: Number, default: -1, select: false }, // replay guard
+      failedAttempts: { type: Number, default: 0, select: false },
+      lockedUntil: { type: Date, select: false },
+    },
   },
   {
     timestamps: true,

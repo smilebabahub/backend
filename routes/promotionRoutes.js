@@ -16,6 +16,12 @@ import {
 } from "../services/promotionStats.js";
 import { sendPromotionSubmittedEmail } from "../services/email.js";
 import { readAccessToken, verifyAccessToken } from "../lib/authToken.js";
+import {
+  initializeGatewayPayment,
+  verifyGatewayPayment,
+  getCountryCode,
+  paymentMatches,
+} from "../lib/paymentGateway.js";
 
 const router = express.Router();
 
@@ -29,7 +35,7 @@ router.get("/pricing", async (req, res) => {
     res.json({ tiers: tiersFor(currency), currency });
   } catch (err) {
     console.error("[promote/pricing]", err);
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 });
 
@@ -41,9 +47,10 @@ router.get("/stats", async (req, res) => {
     res.json(await getPublicStats());
   } catch (err) {
     console.error("[promote/stats]", err);
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 });
+
 
 // ═══════════════════════════════════════════════════════════════════════
 // GET /promote/active   (public)
@@ -58,53 +65,48 @@ router.get("/stats", async (req, res) => {
 //
 // Homepage keeps working — it passes only `limit`.
 // ═══════════════════════════════════════════════════════════════════════
-
+ 
 router.get("/active", async (req, res) => {
   try {
-    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
-    const limit = Math.min(60, parseInt(req.query.limit, 10) || 12);
-    const skip = (page - 1) * limit;
-
-    const status = req.query.status || "live";
-    const country = req.query.country;
+    const page   = Math.max(1, parseInt(req.query.page,  10) || 1);
+    const limit  = Math.min(60, parseInt(req.query.limit, 10) || 12);
+    const skip   = (page - 1) * limit;
+ 
+    const status   = req.query.status   || "live";
+    const country  = req.query.country;
     const category = req.query.category;
-    const tier = req.query.tier;
-    const search = req.query.search;
-
+    const tier     = req.query.tier;
+    const search   = req.query.search;
+  
+ 
     const filter = { status };
-    if (country) filter.country = country;
+    if (country)  filter.country  = country;
     if (category) filter.category = category;
-    if (tier) filter.tier = tier;
+    if (tier)     filter.tier     = tier;
     if (search) {
       filter.$or = [
         { businessName: { $regex: search, $options: "i" } },
-        { title: { $regex: search, $options: "i" } },
-        { description: { $regex: search, $options: "i" } },
+        { title:        { $regex: search, $options: "i" } },
+        { description:  { $regex: search, $options: "i" } },
       ];
     }
-
+ 
     // Sort: live promotions first by go-live date, then by createdAt
-    const sort =
-      status === "live"
-        ? { liveAt: -1, createdAt: -1 }
-        : { expiresAt: -1, createdAt: -1 };
-
+    const sort = status === "live"
+      ? { liveAt: -1, createdAt: -1 }
+      : { expiresAt: -1, createdAt: -1 };
+ 
     const [promotions, total, categories] = await Promise.all([
       Promotion.find(filter)
         .sort(sort)
-        .skip(skip)
-        .limit(limit)
-        .select(
-          "businessName contactName title description videoUrl coverImage thumbnailUrl category tier country liveAt expiresAt views",
-        )
+        .skip(skip).limit(limit)
+        .select("businessName contactName title description videoUrl coverImage thumbnailUrl category tier country liveAt expiresAt views")
         .lean(),
       Promotion.countDocuments(filter),
       // Also return distinct categories currently in play — for filter UI
-      Promotion.distinct("category", { status }).then((arr) =>
-        arr.filter(Boolean),
-      ),
+      Promotion.distinct("category", { status }).then((arr) => arr.filter(Boolean)),
     ]);
-
+ 
     res.json({
       promotions,
       categories,
@@ -117,9 +119,12 @@ router.get("/active", async (req, res) => {
     });
   } catch (err) {
     console.error("[promote/active]", err);
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 });
+
+
+
 
 // ═══════════════════════════════════════════════════════════════════════
 // GET /promote/admin-stats
@@ -133,9 +138,12 @@ router.get("/admin-stats", authenticate, async (req, res) => {
     res.json(await getOverviewStats(filter));
   } catch (err) {
     console.error("[promote/admin-stats]", err);
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 });
+
+
+
 
 // ═══════════════════════════════════════════════════════════════════════
 // GET /promote/my
@@ -152,9 +160,13 @@ router.get("/my", authenticate, async (req, res) => {
       .lean();
     res.json({ promotions });
   } catch (err) {
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 });
+
+
+
+
 
 // ═══════════════════════════════════════════════════════════════════════
 // POST /promote/submit   → sends confirmation email
@@ -253,9 +265,13 @@ router.post("/submit", authenticate, async (req, res) => {
     res.status(201).json({ promotion });
   } catch (err) {
     console.error("[promote/submit]", err);
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 });
+
+
+
+
 
 // ═══════════════════════════════════════════════════════════════════════
 // POST /promote/:id/pay
@@ -279,13 +295,11 @@ router.post("/:id/pay", authenticate, async (req, res) => {
         message: `Cannot pay — promotion is "${promo.status}" (must be payment_pending)`,
       });
     }
-    if (!process.env.FLW_SECRET_KEY) {
-      return res
-        .status(500)
-        .json({ message: "Payment provider not configured" });
-    }
-
-    const frontendUrl = process.env.FRONTEND_URL || "https://smilebabahub.com";
+    const frontendUrl = (
+      process.env.NEXT_PUBLIC_APP_URL ??
+      process.env.FRONTEND_URL ??
+      "https://www.smilebabahub.com"
+    ).replace(/\/+$/, "");
     const txRef = `promo_${promo._id}_${Date.now()}`;
 
     // Use surgical update — same reason as admin PATCH: legacy records
@@ -312,41 +326,42 @@ router.post("/:id/pay", authenticate, async (req, res) => {
         description: `${promo.tier} — ${promo.title}`,
         logo: `${frontendUrl}/logo.png`,
       },
-      meta: { promotionId: String(promo._id), userId: String(userId) },
+      meta: { purpose: "promotion", promotionId: String(promo._id), userId: String(userId) },
     };
 
-    const flwRes = await fetch("https://api.flutterwave.com/v3/payments", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${process.env.FLW_SECRET_KEY}`,
-      },
-      body: JSON.stringify(payload),
-    });
-    const flwData = await flwRes.json();
-
-    if (flwData.status !== "success" || !flwData.data?.link) {
-      console.error("[promote/pay] Flutterwave error:", flwData);
-      return res
-        .status(502)
-        .json({ message: "Could not start payment", details: flwData.message });
+    // Shared gateway: works with FLW_SECRET_KEY_GH / _NG, not only the
+    // bare FLW_SECRET_KEY this route used to insist on ("Payment provider
+    // not configured" whenever only the per-country keys were set).
+    let paymentLink;
+    try {
+      ({ paymentLink } = await initializeGatewayPayment({
+        countryCode: getCountryCode(promo.currency),
+        payload,
+      }));
+    } catch (e) {
+      console.error("[promote/pay] Flutterwave error:", e.response?.data ?? e.message);
+      return res.status(502).json({ message: "Could not start payment. Please try again." });
     }
 
-    res.json({ status: "redirect", checkoutUrl: flwData.data.link, txRef });
+    res.json({ status: "redirect", checkoutUrl: paymentLink, paymentLink, txRef });
   } catch (err) {
     console.error("[promote/:id/pay]", err);
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Could not start payment. Please try again." });
   }
 });
+
+
+
 
 // ═══════════════════════════════════════════════════════════════════════
 // POST /promote/verify
 // ═══════════════════════════════════════════════════════════════════════
 router.post("/verify", async (req, res) => {
   try {
-    const { txRef, transactionId } = req.body;
-    const ref = txRef || req.body.tx_ref;
-    if (!ref) return res.status(400).json({ message: "txRef required" });
+    const ref = req.body.txRef ?? req.body.tx_ref ?? req.body.ref;
+    if (typeof ref !== "string" || !ref.startsWith("promo_")) {
+      return res.status(400).json({ message: "txRef required" });
+    }
 
     const promo = await Promotion.findOne({ paymentRef: ref });
     if (!promo) return res.status(404).json({ message: "Promotion not found" });
@@ -354,52 +369,45 @@ router.post("/verify", async (req, res) => {
     if (["paid", "live"].includes(promo.status)) {
       return res.json({ status: promo.status, promotion: promo });
     }
-    if (!process.env.FLW_SECRET_KEY) {
-      return res
-        .status(500)
-        .json({ message: "Payment provider not configured" });
+
+    const verifyId = req.body.transactionId ?? req.body.transaction_id ?? req.body.id ?? ref;
+    let payment;
+    try {
+      payment = await verifyGatewayPayment({
+        countryCode: getCountryCode(promo.currency),
+        transactionId: verifyId,
+      });
+    } catch (e) {
+      console.warn("[promote/verify] lookup failed:", e.response?.data?.message ?? e.message);
+      return res.status(200).json({ status: "pending" });
     }
 
-    const verifyId = transactionId ?? req.body.id;
-    if (!verifyId)
-      return res.status(400).json({ message: "transactionId required" });
+    const match = paymentMatches(payment, {
+      txRef: ref, amount: promo.amount, currency: promo.currency,
+    });
+    if (!match.ok) {
+      console.error("[promote/verify]", promo._id, match.reason);
+      // Was: { message, vData } — the raw Flutterwave response, including
+      // customer details, went straight back to the browser
+      return res.status(400).json({ message: "Payment verification failed", code: match.code });
+    }
 
-    const vRes = await fetch(
-      `https://api.flutterwave.com/v3/transactions/${verifyId}/verify`,
-      { headers: { Authorization: `Bearer ${process.env.FLW_SECRET_KEY}` } },
-    );
-    const vData = await vRes.json();
-    const tx = vData.data;
-
-    const isValid =
-      vData.status === "success" &&
-      tx?.status === "successful" &&
-      Number(tx.amount) >= Number(promo.amount) &&
-      tx.currency === promo.currency &&
-      tx.tx_ref === ref;
-
-    if (!isValid)
-      return res
-        .status(400)
-        .json({ message: "Payment verification failed", vData });
-
-    // Surgical update (same reason)
-    const updated = await Promotion.findByIdAndUpdate(
-      promo._id,
-      { $set: { status: "paid", paidAt: new Date(), flwTxId: String(tx.id) } },
+    // Atomic: only flips once, whoever gets here first
+    const updated = await Promotion.findOneAndUpdate(
+      { _id: promo._id, status: { $nin: ["paid", "live"] } },
+      { $set: { status: "paid", paidAt: new Date(), flwTxId: String(payment.id) } },
       { new: true, runValidators: false },
     );
-    res.json({ status: "paid", promotion: updated });
+    res.json({ status: "paid", promotion: updated ?? (await Promotion.findById(promo._id)) });
   } catch (err) {
     console.error("[promote/verify]", err);
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Verification failed" });
   }
 });
 
-// ═══════════════════════════════════════════════════════════════════════
-// POST /promote/webhook
-// ═══════════════════════════════════════════════════════════════════════
-router.post("/webhook", async (req, res) => {
+// Exported so the single Flutterwave webhook URL (routes/flutterwaveWebhook.js)
+// can hand promotion payments here.
+export async function promotionWebhook(req, res) {
   try {
     // Accept the hash under any of the names used across the codebase.
     // Before, only FLW_WEBHOOK_HASH was checked — which isn't set on
@@ -423,22 +431,30 @@ router.post("/webhook", async (req, res) => {
     }
     const event = req.body;
     if (
-      event.event === "charge.completed" &&
-      event.data?.status === "successful"
+      event?.event === "charge.completed" &&
+      event.data?.status === "successful" &&
+      typeof event.data.tx_ref === "string" &&
+      event.data.tx_ref.startsWith("promo_")
     ) {
       const promo = await Promotion.findOne({ paymentRef: event.data.tx_ref });
       if (promo && !["paid", "live"].includes(promo.status)) {
-        await Promotion.findByIdAndUpdate(
-          promo._id,
-          {
-            $set: {
-              status: "paid",
-              paidAt: new Date(),
-              flwTxId: String(event.data.id),
-            },
-          },
-          { runValidators: false },
-        );
+        // Re-check with Flutterwave: amount, currency and reference
+        const payment = await verifyGatewayPayment({
+          countryCode: getCountryCode(promo.currency),
+          transactionId: event.data.id,
+        });
+        const match = paymentMatches(payment, {
+          txRef: promo.paymentRef, amount: promo.amount, currency: promo.currency,
+        });
+        if (match.ok) {
+          await Promotion.findOneAndUpdate(
+            { _id: promo._id, status: { $nin: ["paid", "live"] } },
+            { $set: { status: "paid", paidAt: new Date(), flwTxId: String(payment.id) } },
+            { runValidators: false },
+          );
+        } else {
+          console.error("[promote/webhook]", promo._id, match.reason);
+        }
       }
     }
     res.sendStatus(200);
@@ -446,7 +462,10 @@ router.post("/webhook", async (req, res) => {
     console.error("[promote/webhook]", err);
     res.sendStatus(500);
   }
-});
+}
+router.post("/webhook", promotionWebhook);
+
+
 
 // ═══════════════════════════════════════════════════════════════════════
 // // GET /promote/:id
@@ -505,7 +524,7 @@ router.get("/:id", async (req, res) => {
     return res.status(404).json({ message: "Not found" });
   } catch (err) {
     console.error("[promote/:id]", err);
-    res.status(500).json({ message: err.message });
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 });
 

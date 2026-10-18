@@ -18,6 +18,8 @@ import fs from "fs";
 
 import connectDB from "./config/db.js";
 import { verifyMailer } from "./lib/mailer.js";
+import { stripMongoOperators } from "./lib/sanitize.js";
+import { flutterwaveWebhook } from "./routes/flutterwaveWebhook.js";
 import authRoute from "./routes/authRoute.js";
 import adRoute from "./routes/adRoute.js";
 import productRoute from "./routes/productRoute.js";
@@ -31,7 +33,7 @@ import marketerRoutes, { updatesRouter } from "./routes/marketerRoute.js";
 import adBoostPaymentRoutes from "./routes/adBoostPaymentRoute.js";
 import newsRoutes from "./routes/newsRoutes.js";
 import promotionRoutes from "./routes/promotionRoutes.js";
-import adminPromotionRoutes from "./routes/admin-promotions.js";
+import adminPromotionRoutes from './routes/admin-promotions.js'
 import waitlistRoutes from "./routes/waitlist.js";
 import transferRoutes from "./routes/transferRoute.js";
 
@@ -48,8 +50,11 @@ import {
 import supportRoutes from "./routes/supportRoute.js";
 import reportRoutes from "./routes/reportRoute.js";
 import { startAccountDeletionCron } from "./cron/accountDeletion.js";
+import { startBookingExpiryCron } from "./cron/bookingExpiry.js";
 import onboardingRoutes from "./routes/vendorOnboardingRoute.js";
 import { createAdapter } from "@socket.io/redis-adapter";
+
+
 
 // ── Setup ─────────────────────────────────────────────────────────────────────
 if (!fs.existsSync("uploads")) fs.mkdirSync("uploads");
@@ -78,14 +83,18 @@ const WEBHOOK_PATHS = [
   "/smilebaba/orders/ng/webhook",
   "/smilebaba/orders/intl/webhook",
   "/smilebaba/bookings/webhook",
+  "/smilebaba/payments/flutterwave/webhook", // the single URL for the Flutterwave dashboard
 ];
 WEBHOOK_PATHS.forEach((path) =>
   app.use(path, express.raw({ type: "application/json" })),
 );
 
 // ── Body parsers ──────────────────────────────────────────────────────────────
-app.use(express.json({ limit: "30mb" }));
-app.use(express.urlencoded({ extended: true, limit: "30mb" }));
+// 2 MB: images and videos go straight to Cloudinary, so no request body
+// here is ever large. 30 MB let anyone tie up memory with junk JSON.
+app.use(express.json({ limit: "2mb" }));
+app.use(express.urlencoded({ extended: true, limit: "2mb" }));
+app.use(stripMongoOperators);
 app.use(cookieParser());
 
 // ── Required env var check ───────────────────────────────────────────────────
@@ -99,6 +108,7 @@ const REQUIRED_ENV = [
   "EMAIL_USER",
   "EMAIL_PASS",
 ];
+
 
 const missing = REQUIRED_ENV.filter((k) => {
   // Allow either the base key OR a country-specific variant
@@ -128,6 +138,7 @@ if (missing.length) {
   // Don't crash in dev — just warn
   if (process.env.NODE_ENV === "production") process.exit(1);
 }
+
 
 // ── CORS ──────────────────────────────────────────────────────────────────────
 // Exact origins always allowed
@@ -171,6 +182,7 @@ function isAllowedOrigin(origin) {
   return false;
 }
 
+
 app.use(
   cors({
     origin: (origin, cb) => {
@@ -190,20 +202,17 @@ app.use(
 // Helmet — disable HSTS and COOP/COEP in dev to avoid 426s on http://localhost.
 // HSTS in particular makes browsers cache "always upgrade to HTTPS" which then
 // breaks http requests for the lifetime of the cache.
-app.use(
-  helmet({
-    crossOriginResourcePolicy: false,
-    crossOriginOpenerPolicy: false,
-    crossOriginEmbedderPolicy: false,
-    // HSTS only in production
-    hsts:
-      process.env.NODE_ENV === "production"
-        ? { maxAge: 31536000, includeSubDomains: true }
-        : false,
-    // Disable Content-Security-Policy in dev — it commonly breaks Next dev HMR
-    contentSecurityPolicy: process.env.NODE_ENV === "production",
-  }),
-);
+app.use(helmet({
+  crossOriginResourcePolicy:   false,
+  crossOriginOpenerPolicy:     false,
+  crossOriginEmbedderPolicy:   false,
+  // HSTS only in production
+  hsts: process.env.NODE_ENV === "production"
+    ? { maxAge: 31536000, includeSubDomains: true }
+    : false,
+  // Disable Content-Security-Policy in dev — it commonly breaks Next dev HMR
+  contentSecurityPolicy: process.env.NODE_ENV === "production",
+}));
 // Same "common" format, but tokens in query strings (SSE ?token=…, reset
 // links, deletion confirms) are masked before they reach Render's logs.
 morgan.token("safe-url", (req) =>
@@ -271,6 +280,36 @@ app.use(
   }),
 );
 
+// ── Abuse limits on public write endpoints ─────────────────────────────────────
+// Contact form, waitlist, reports and "request a callback" send email/SMS or
+// notify vendors. 500 / 15 min (the global limit) is far too generous there.
+const formLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  message: { message: "Too many submissions. Please try again in a few minutes." },
+  keyGenerator: (req) => {
+    const ip = resolveClientIP(req) || req.ip || "127.0.0.1";
+    try {
+      return ipKeyGenerator(ip);
+    } catch {
+      return ip;
+    }
+  },
+  skip: (req) => req.method !== "POST",
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+app.use(
+  [
+    "/smilebaba/support/contact",
+    "/smilebaba/support/deletion-request",
+    "/smilebaba/waitlist",
+    "/smilebaba/reports",
+    "/smilebaba/ads/:id/callback",
+  ],
+  formLimiter,
+);
+
 // ── Routes ────────────────────────────────────────────────────────────────────
 
 // ── /admin/live — SSE endpoint, accepts ?token= for EventSource clients ────
@@ -304,6 +343,8 @@ app.get("/smilebaba/admin/live", async (req, res) => {
   }
 });
 
+// One webhook URL for all Flutterwave payments (see routes/flutterwaveWebhook.js)
+app.post("/smilebaba/payments/flutterwave/webhook", flutterwaveWebhook);
 app.use("/smilebaba/auth", authRoute);
 app.use("/smilebaba/ads", adRoute);
 app.use("/smilebaba/products", productRoute);
@@ -325,14 +366,17 @@ app.use("/smilebaba/support", supportRoutes);
 app.use("/smilebaba/reports", reportRoutes);
 app.use("/smilebaba/onboarding", onboardingRoutes);
 
+
 // ── Health check — used by BackendWakeUp component + uptime monitors ─────
 // Returns 200 immediately — just proves the server is awake.
 app.get("/smilebaba/health", (_req, res) =>
-  res.status(200).json({
-    status: "ok",
-    uptime: Math.floor(process.uptime()),
-    ts: Date.now(),
-  }),
+  res
+    .status(200)
+    .json({
+      status: "ok",
+      uptime: Math.floor(process.uptime()),
+      ts: Date.now(),
+    }),
 );
 app.get(
   "/smilebaba/payments/referral/:code",
@@ -353,7 +397,7 @@ const io = new Server(server, {
     methods: ["GET", "POST"],
     credentials: true,
   },
-  allowEIO3: true,
+  // allowEIO3 removed: every current client uses socket.io-client v4 (EIO4)
   pingTimeout: 60000, // 60s before considering connection dead
   pingInterval: 25000, // ping every 25s
   upgradeTimeout: 10000, // wait 10s for transport upgrade
@@ -388,6 +432,7 @@ await connectRedis().catch((e) =>
 );
 startSubscriptionCron();
 startAccountDeletionCron();
+startBookingExpiryCron();
 
 // ── 404 + global error ────────────────────────────────────────────────────────
 app.use((_req, res) => res.status(404).json({ message: "Route not found" }));
@@ -396,20 +441,14 @@ app.use((err, _req, res, _next) => {
   // Known client errors keep their status; everything else is a generic
   // 500 in production (err.message used to leak Mongo/multer internals).
   const status =
-    err.status ??
-    err.statusCode ??
-    (err.type === "entity.too.large"
-      ? 413
-      : err.type === "entity.parse.failed"
-        ? 400
-        : /not allowed by CORS|Origin .* not allowed/.test(err.message ?? "")
-          ? 403
-          : 500);
+    err.status ?? err.statusCode ??
+    (err.type === "entity.too.large" ? 413
+      : err.type === "entity.parse.failed" ? 400
+      : /not allowed by CORS|Origin .* not allowed/.test(err.message ?? "") ? 403
+      : 500);
   const expose = status < 500 || process.env.NODE_ENV !== "production";
   res.status(status).json({
-    message: expose
-      ? (err.message ?? "Request failed")
-      : "Something went wrong. Please try again.",
+    message: expose ? (err.message ?? "Request failed") : "Something went wrong. Please try again.",
   });
 });
 

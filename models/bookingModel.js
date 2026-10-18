@@ -97,6 +97,14 @@ const bookingSchema = new mongoose.Schema(
     flwTxId: String,
     paidAt: Date,
 
+    // Unpaid bookings hold the dates only until this moment. Before, a
+    // "pending" booking held them forever — the website created bookings
+    // without ever taking payment, so abandoned requests blocked the
+    // calendar for everyone. Refreshed each time the guest opens payment.
+    holdUntil: { type: Date, index: true },
+    // Paid after the hold lapsed and someone else took the dates → refunded
+    refundStatus: { type: String, enum: ["none", "requested", "processed", "failed"], default: "none" },
+
     // ── Lifecycle ────────────────────────────────────────────────────
     checkedInAt: Date,
     checkedOutAt: Date,
