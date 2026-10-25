@@ -52,6 +52,7 @@ import reportRoutes from "./routes/reportRoute.js";
 import { startAccountDeletionCron } from "./cron/accountDeletion.js";
 import { startBookingExpiryCron } from "./cron/bookingExpiry.js";
 import { startCampaignRunner } from "./lib/campaignRunner.js";
+import aliexpressRoute from "./routes/aliexpressRoute.js";
 import { unsubscribe as emailUnsubscribe } from "./controllers/campaignController.js";
 import onboardingRoutes from "./routes/vendorOnboardingRoute.js";
 import { createAdapter } from "@socket.io/redis-adapter";
@@ -349,6 +350,7 @@ app.get("/smilebaba/admin/live", async (req, res) => {
 app.post("/smilebaba/payments/flutterwave/webhook", flutterwaveWebhook);
 app.use("/smilebaba/auth", authRoute);
 app.use("/smilebaba/ads", adRoute);
+app.use("/smilebaba/aliexpress", aliexpressRoute); // affiliate catalogue (keys stay server-side)
 app.use("/smilebaba/products", productRoute);
 app.use("/smilebaba/payments", paymentRoute);
 app.use("/smilebaba/payments/boost", adBoostPaymentRoutes);

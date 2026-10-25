@@ -45,6 +45,10 @@ import {
   resumeBroadcast,
 } from "../controllers/broadcastController.js";
 import {
+  aliexpressStatus,
+  aliexpressReport,
+} from "../controllers/aliexpressAdminController.js";
+import {
   suspendUser,
   unsuspendUser,
   removeUserForFraud,
@@ -74,6 +78,10 @@ router.get("/ads", getAds);
 // Email
 router.post("/email/send", sendAdminEmail);
 router.post("/email/bulk", sendBulkEmail); // now creates a tracked campaign
+
+// AliExpress affiliate shop
+router.get("/aliexpress/status", aliexpressStatus);
+router.get("/aliexpress/report", aliexpressReport);
 
 // Email campaigns (bulk email that actually finishes, with progress)
 router.get("/campaigns", listCampaigns);
