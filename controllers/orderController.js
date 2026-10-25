@@ -497,6 +497,23 @@ export const createOrder = async (req, res) => {
         });
       }
 
+      // Stays are booked by date; real estate is arranged with the seller.
+      // Neither goes through the cart (the apps already hide the button —
+      // this stops a hand-made request).
+      const cat = String(ad.category?.main ?? "").toLowerCase();
+      if (["apartments", "properties", "hotels", "stays"].includes(cat)) {
+        return res.status(400).json({
+          message: `"${ad.title}" is a stay — book it by date instead.`,
+          code: "BOOK_INSTEAD",
+        });
+      }
+      if (cat === "real-estate") {
+        return res.status(400).json({
+          message: `"${ad.title}" is a property listing — contact the seller to arrange it.`,
+          code: "CONTACT_SELLER",
+        });
+      }
+
       const price = adPrice(ad);
       if (!(price > 0)) {
         return res.status(400).json({

@@ -3,6 +3,7 @@
 // Real-time messaging is handled separately in socketHandler.js.
 
 import Message from "../models/chatModel.js";
+import User from "../models/user.js";
 import mongoose from "mongoose";
 
 // ── Deterministic room name for two users ─────────────────────────────────────
@@ -63,6 +64,22 @@ export const getOrCreateRoom = async (req, res) => {
       return res.status(400).json({ message: "Cannot chat with yourself" });
     }
 
+    // Who they're talking to — the app used to show "Seller" because it
+    // only knew the name if the previous screen passed it along.
+    const other = await User.findById(otherId)
+      .select("username storeName profilePicture storeLogo isSuspended isDeleted role")
+      .lean();
+    if (!other) {
+      return res.status(404).json({ message: "This account no longer exists.", code: "NO_USER" });
+    }
+    const otherUser = {
+      _id: String(other._id),
+      username: other.isDeleted ? "Removed account" : (other.storeName || other.username || "SmileBaba user"),
+      profilePicture: other.isDeleted ? null : (other.profilePicture || other.storeLogo || null),
+      isVendor: other.role === "vendor",
+      unavailable: Boolean(other.isSuspended || other.isDeleted),
+    };
+
     const room = buildRoomId(myId, otherId);
 
     // Fetch recent messages (newest first, then reverse for display)
@@ -86,6 +103,7 @@ export const getOrCreateRoom = async (req, res) => {
 
     res.status(200).json({
       room,
+      otherUser,
       messages: messages.reverse().map(shapeMessage),
     });
   } catch (error) {
@@ -178,13 +196,35 @@ export const getRoomMessages = async (req, res) => {
     if (!isRoomMember(room, myId)) {
       return res.status(403).json({ message: "Not your conversation" });
     }
-    const limit   = Math.min(Number(req.query.limit ?? 30), 100);
+    const n       = Number.parseInt(String(req.query.limit ?? "30"), 10);
+    const limit   = Number.isFinite(n) && n > 0 ? Math.min(n, 100) : 30;
 
     const filter = {
       room,
       deletedFor: { $ne: myId },
       deleted:    false,
     };
+
+    // ?after=ISO — only what arrived since then, oldest first. The app
+    // polls with this when the live socket is down, so new messages still
+    // show up within a few seconds.
+    const after = req.query.after;
+    if (after) {
+      const d = new Date(String(after));
+      if (isNaN(d.getTime())) return res.status(400).json({ message: "Bad cursor" });
+      filter.createdAt = { $gt: d };
+      const fresh = await Message.find(filter)
+        .sort({ createdAt: 1 })
+        .limit(limit)
+        .populate("sender",   "username profilePicture")
+        .populate("receiver", "username profilePicture")
+        .lean();
+      return res.status(200).json({
+        messages: fresh.map(shapeMessage),
+        hasMore: fresh.length === limit,
+      });
+    }
+
     if (before) {
       const d = new Date(String(before));
       if (!isNaN(d.getTime())) filter.createdAt = { $lt: d };
@@ -205,6 +245,27 @@ export const getRoomMessages = async (req, res) => {
   } catch (error) {
     console.error("getRoomMessages error:", error);
     res.status(500).json({ message: "Failed to load messages" });
+  }
+};
+
+// ── POST /chat/read/:room ─────────────────────────────────────────────────────
+// Marks the other person's messages as read. REST twin of the socket's
+// mark_read, for when the socket is down.
+export const markRoomRead = async (req, res) => {
+  try {
+    const myId = String(req.user.userId);
+    const { room } = req.params;
+    if (!isRoomMember(room, myId)) {
+      return res.status(403).json({ message: "Not your conversation" });
+    }
+    const r = await Message.updateMany(
+      { room, receiver: myId, readBy: { $ne: myId } },
+      { $addToSet: { readBy: myId } },
+    );
+    res.json({ updated: r.modifiedCount ?? 0 });
+  } catch (error) {
+    console.error("markRoomRead error:", error);
+    res.status(500).json({ message: "Failed to mark read" });
   }
 };
 

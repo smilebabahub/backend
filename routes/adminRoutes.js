@@ -14,8 +14,16 @@ import {
   getStatsTrend,
   getConversionStats,
   sendAdminEmail,
-  sendBulkEmail,
 } from "../controllers/adminController.js";
+import {
+  sendBulkEmail,
+  createCampaign,
+  previewCampaignAudience,
+  listCampaigns,
+  pauseCampaign,
+  resumeCampaign,
+  cancelCampaign,
+} from "../controllers/campaignController.js";
 import {
   getLiveAnalytics,
   getHourlyViews,
@@ -36,6 +44,12 @@ import {
   getBroadcasts,
   resumeBroadcast,
 } from "../controllers/broadcastController.js";
+import {
+  suspendUser,
+  unsuspendUser,
+  removeUserForFraud,
+  getUserAudit,
+} from "../controllers/adminModerationController.js";
 
 const router = express.Router();
 router.use(authenticate, requireAdmin);
@@ -46,6 +60,11 @@ router.get("/stats/conversion", getConversionStats);
 router.get("/users", getUsers);
 router.get("/users/:id", getUserDetail);
 router.patch("/users/:id/role", setUserRole);
+// Fraud / abuse moderation (admin only — router.use above)
+router.patch("/users/:id/suspend", suspendUser);
+router.patch("/users/:id/unsuspend", unsuspendUser);
+router.delete("/users/:id", removeUserForFraud);
+router.get("/users/:id/audit", getUserAudit);
 router.get("/subscriptions", getSubscriptions);
 router.patch("/subscriptions/:userId/grant", grantSubscription);
 router.get("/marketers", getMarketers);
@@ -54,7 +73,15 @@ router.get("/ads", getAds);
 
 // Email
 router.post("/email/send", sendAdminEmail);
-router.post("/email/bulk", sendBulkEmail);
+router.post("/email/bulk", sendBulkEmail); // now creates a tracked campaign
+
+// Email campaigns (bulk email that actually finishes, with progress)
+router.get("/campaigns", listCampaigns);
+router.get("/campaigns/preview", previewCampaignAudience);
+router.post("/campaigns", createCampaign);
+router.post("/campaigns/:id/pause", pauseCampaign);
+router.post("/campaigns/:id/resume", resumeCampaign);
+router.post("/campaigns/:id/cancel", cancelCampaign);
 
 // Analytics
 router.get("/analytics/live", getLiveAnalytics);

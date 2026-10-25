@@ -50,6 +50,9 @@ async function runPayouts(schedule) {
   const vendors = await User.find({
     payoutSchedule: schedule,
     role: { $in: ["vendor", "admin"] },
+    // No money out to accounts suspended or removed for fraud
+    isSuspended: { $ne: true },
+    isDeleted: { $ne: true },
   })
     .select(
       "_id username storeName email payoutMethod momoDetails bankDetails country currency",

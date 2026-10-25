@@ -60,6 +60,10 @@ import {
 } from "../lib/paymentGateway.js";
 import { notify } from "../lib/notify.js";
 
+// SmileStays = short stays and hotels. "properties" is an old name kept for
+// rows created before the rename.
+const STAY_CATEGORIES = new Set(["apartments", "properties", "hotels", "stays"]);
+
 const COMMISSION_RATE = 0.05;
 const money = (n) => Math.round(Number(n || 0) * 100) / 100;
 const sym = (c) => (c === "NGN" ? "₦" : "₵");
@@ -464,6 +468,16 @@ export const createBooking = async (req, res) => {
 
     if (!ad) {
       return res.status(404).json({ message: "Property listing not found" });
+    }
+    // Only SmileStays listings (short stays & hotels) are booked by date.
+    // Real estate (rent / sale) lives in the marketplace and is arranged
+    // with the seller directly.
+    const mainCat = String(ad.category?.main ?? ad.category ?? "").toLowerCase();
+    if (!STAY_CATEGORIES.has(mainCat)) {
+      return res.status(400).json({
+        message: "This listing isn't booked by date. Contact the seller instead.",
+        code: "NOT_BOOKABLE",
+      });
     }
     if (ad.isSold || ad.isPaused || ad.isActive === false) {
       return res.status(400).json({

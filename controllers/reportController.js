@@ -12,6 +12,7 @@
 // admin. A scam that runs overnight costs more than a real listing hidden
 // for an hour by mistake, and the vendor gets told and can appeal.
 
+import { disconnectUser } from "../lib/socketHandler.js";
 import Ad from "../models/adModel.js";
 import User from "../models/user.js";
 import Report, {
@@ -296,15 +297,34 @@ export const resolveReport = async (req, res) => {
     }
 
     if (resolution === "vendor_suspended" && report.vendor) {
-      await User.updateOne(
-        { _id: report.vendor },
-        { $set: { isSuspended: true, suspendedAt: new Date() } },
-      );
-      // Their listings go with them
-      await Ad.updateMany(
-        { postedBy: report.vendor },
-        { $set: { isActive: false } },
-      );
+      // Same effect as Admin → Users → Suspend. isActive:false is what the
+      // login/refresh/OAuth checks read; the tokenVersion bump ends every
+      // session immediately. (This used to write fields the schema didn't
+      // declare, so suspending a vendor silently did nothing.)
+      const target = await User.findById(report.vendor).select("role").lean();
+      if (target && target.role !== "admin") {
+        await User.updateOne(
+          { _id: report.vendor },
+          {
+            $set: {
+              isSuspended: true,
+              isActive: false,
+              suspendedAt: new Date(),
+              suspendedBy: req.user.userId,
+              suspensionReason: report.resolutionNote || "Reported by users",
+              refreshToken: null,
+              pushTokens: [],
+            },
+            $inc: { tokenVersion: 1 },
+          },
+        );
+        disconnectUser(report.vendor);
+        // Their listings go with them (and come back if the suspension is lifted)
+        await Ad.updateMany(
+          { postedBy: report.vendor, isActive: true },
+          { $set: { isActive: false, hiddenBySuspension: true } },
+        );
+      }
     }
 
     if (resolution === "vendor_warned" && report.vendor) {

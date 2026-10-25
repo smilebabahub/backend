@@ -33,7 +33,6 @@ import {
   twoFactorVerifyLogin,
 } from "../controllers/twoFactorController.js";
 
-
 const router = express.Router();
 
 // ── IP resolver (inlined — no separate file) ──────────────────────────────

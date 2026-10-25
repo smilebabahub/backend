@@ -51,6 +51,8 @@ import supportRoutes from "./routes/supportRoute.js";
 import reportRoutes from "./routes/reportRoute.js";
 import { startAccountDeletionCron } from "./cron/accountDeletion.js";
 import { startBookingExpiryCron } from "./cron/bookingExpiry.js";
+import { startCampaignRunner } from "./lib/campaignRunner.js";
+import { unsubscribe as emailUnsubscribe } from "./controllers/campaignController.js";
 import onboardingRoutes from "./routes/vendorOnboardingRoute.js";
 import { createAdapter } from "@socket.io/redis-adapter";
 
@@ -355,6 +357,10 @@ app.use("/smilebaba/updates", updatesRouter);
 app.use("/smilebaba/chat", chatRoute); // ← REST chat API
 app.use("/smilebaba/orders", orderRoutes);
 app.use("/smilebaba/bookings", bookingRoutes);
+// Unsubscribe link in campaign emails (public; signed link, so no login).
+// POST is the one-click button Gmail/Yahoo show next to the sender.
+app.get("/smilebaba/email/unsubscribe", emailUnsubscribe);
+app.post("/smilebaba/email/unsubscribe", emailUnsubscribe); // signed link; Gmail posts from shared IPs, so no per-IP limit
 app.use("/smilebaba/admin", adminRoutes);
 app.use("/smilebaba/analytics", analyticsRoutes); // page view tracking
 app.use("/smilebaba", newsRoutes);
@@ -433,6 +439,7 @@ await connectRedis().catch((e) =>
 startSubscriptionCron();
 startAccountDeletionCron();
 startBookingExpiryCron();
+startCampaignRunner();
 
 // ── 404 + global error ────────────────────────────────────────────────────────
 app.use((_req, res) => res.status(404).json({ message: "Route not found" }));

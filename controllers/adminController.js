@@ -121,6 +121,10 @@ export const getUsers = async (req, res) => {
     const filter = {};
     if (role)    filter.role    = role;
     if (country) filter.country = country;
+    // ?status=suspended | removed | active
+    if (req.query.status === "suspended") filter.isSuspended = true;
+    else if (req.query.status === "removed") filter.isDeleted = true;
+    else if (req.query.status === "active") filter.isSuspended = { $ne: true };
     if (search) {
       filter.$or = [
         { username: { $regex: escapeRegex(search), $options: "i" } },
@@ -170,7 +174,7 @@ export const getUsers = async (req, res) => {
 export const getUserDetail = async (req, res) => {
   try {
     const user = await User.findById(req.params.id)
-      .select("-password")
+      .select("-password -refreshToken -resetToken -resetExpires")
       .lean();
     if (!user) return res.status(404).json({ message: "User not found" });
 
@@ -1072,100 +1076,9 @@ export const sendAdminEmail = async (req, res) => {
 // Strategy: send ONE email every 3 s (20/min) so we never trigger the 421
 // temporary block. For 312 recipients that's ~16 minutes — perfectly fine
 // since this runs async after the 202 response.
-export const sendBulkEmail = async (req, res) => {
-  // Respond immediately — bulk send runs fully async
-  res.status(202).json({ message: "Bulk email job started" });
+// sendBulkEmail moved to controllers/campaignController.js — it now runs
+// as a tracked, resumable campaign instead of a loop inside the request.
 
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-  // One email every 3 000 ms = 20 / min — safely under Gmail's threshold
-  const DELAY_MS = 3_000;
-
-  try {
-    const { audience, country, subject, message } = req.body;
-    const { sendAdminDirectEmail } = await import("../lib/emailService.js");
-
-    let recipients = [];
-
-    if (audience === "marketers") {
-      recipients = await Marketer.find({ isActive: true })
-        .select("email name").lean();
-    } else {
-      const filter = {};
-      if (audience === "vendors")      filter.role = "vendor";
-      else if (audience === "users")   filter.role = { $in: ["guest", "vendor"] };
-      // "all" — no role filter
-      if (country) filter.country = country;
-      recipients = await User.find(filter).select("email username").lean();
-    }
-
-    console.log(
-      `[bulk email] Starting job: ${recipients.length} recipients, ` +
-      `subject: "${subject}", delay: ${DELAY_MS}ms`
-    );
-
-    let sent = 0, failed = 0, skipped = 0;
-
-    // Import MX validator to skip addresses that will definitely bounce
-    const { validateEmail } = await import("../lib/validateEmail.js");
-
-    for (const r of recipients) {
-      const name  = r.name ?? r.username ?? "there";
-      const email = r.email?.trim().toLowerCase();
-
-      if (!email) { skipped++; continue; }
-
-      // Quick format check — skip obviously invalid addresses without DNS call
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-        console.warn(`[bulk email] Skipping invalid address: ${email}`);
-        skipped++;
-        continue;
-      }
-
-      // DNS MX check — skip addresses whose domain has no mail servers
-      // (catches @gmail.com addresses that don't exist at the domain level
-      //  and any typo domains like @gmial.com)
-      try {
-        const check = await validateEmail(email);
-        if (!check.valid) {
-          console.warn(`[bulk email] Skipping ${email}: ${check.reason}`);
-          skipped++;
-          await sleep(DELAY_MS);
-          continue;
-        }
-      } catch {
-        // validateEmail never throws but guard anyway
-      }
-
-      try {
-        await sendAdminDirectEmail({ to: email, name, subject, message });
-        sent++;
-      } catch (err) {
-        failed++;
-        console.error(`[bulk email] Failed for ${email}:`, err.message);
-      }
-
-      // Throttle — one email per DELAY_MS
-      await sleep(DELAY_MS);
-    }
-
-    console.log(
-      `[bulk email] Done — sent: ${sent}, failed: ${failed}, ` +
-      `skipped (invalid): ${skipped} / ${recipients.length} total`
-    );
-  } catch (err) {
-    console.error("[bulk email] Job error:", err);
-  }
-};
-
-// ══════════════════════════════════════════════════════════════════════════
-// BUSINESS ANALYTICS — DETAILED REPORTING FOR DECISION MAKING
-// ══════════════════════════════════════════════════════════════════════════
-
-// ── GET /admin/analytics/business ─────────────────────────────────────────
-// Comprehensive business analytics combining revenue, growth, retention,
-// product performance and geographic insights.
-// Query params: country (Ghana|Nigeria|all), days (7|14|30|90)
 export const getBusinessAnalytics = async (req, res) => {
   try {
     const country = req.query.country ?? "all";

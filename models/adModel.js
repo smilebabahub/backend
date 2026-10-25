@@ -190,6 +190,9 @@ const adSchema = new mongoose.Schema(
 
     // ── Status & visibility ───────────────────────────────────────────────
     isActive:  { type: Boolean, default: true,  index: true },
+    // Set when the owner is suspended, so unsuspending brings back exactly
+    // the listings that were live — not ones they had switched off.
+    hiddenBySuspension: { type: Boolean, default: false },
     isSold:    { type: Boolean, default: false },
     isPaused:  { type: Boolean, default: false },  // vendor paused (not expired)
     isFeatured:{ type: Boolean, default: false },  // admin-featured on homepage

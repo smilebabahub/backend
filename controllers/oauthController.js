@@ -9,6 +9,7 @@
 import axios from "axios";
 import { OAuth2Client } from "google-auth-library";
 import User from "../models/user.js";
+import { isBanned } from "../models/bannedIdentityModel.js";
 import { sendRegistrationEmails } from "../lib/emailService.js";
 import { logError } from "../lib/errorLog.js";
 import { serializeUser, issueSession } from "./authController.js";
@@ -82,6 +83,12 @@ async function loginOrCreateOAuthUser({
     }
 
     // 3. No existing user — create new account
+    if (!user && email && (await isBanned({ email }))) {
+      return res.status(403).json({
+        message: "This email can't be used on SmileBaba Hub. Contact support@smilebabahub.com.",
+        code: "IDENTITY_BANNED",
+      });
+    }
     if (!user) {
       const username =
         name ||

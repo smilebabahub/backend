@@ -67,6 +67,8 @@ const marketerSchema = new mongoose.Schema(
     },
 
     isActive: { type: Boolean, default: true },
+    // Unsubscribe link in campaign emails
+    emailMarketingOptOut: { type: Boolean, default: false },
     lastLogin: { type: Date, default: null },
   },
   { timestamps: true },

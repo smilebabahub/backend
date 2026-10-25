@@ -150,7 +150,15 @@ const userSchema = new Schema(
       lowercase: true,
       trim: true,
     },
-    password: { type: String, required: true },
+    // Required for email sign-ups only. Google/Facebook accounts have no
+    // password — with a flat `required: true` every first-time Google
+    // sign-up failed validation (OAuth creates them with password: null).
+    password: {
+      type: String,
+      required: function () {
+        return !this.authProvider || this.authProvider === "local";
+      },
+    },
     role: {
       type: String,
       enum: ["guest", "vendor", "admin"],
@@ -307,6 +315,22 @@ const userSchema = new Schema(
     resetToken: { type: String, default: null },
     resetExpires: { type: Date, default: null },
     isActive: { type: Boolean, default: true },
+
+    // Set by the unsubscribe link in campaign emails. Campaigns skip these
+    // people; account emails (receipts, resets, security) still go out.
+    emailMarketingOptOut: { type: Boolean, default: false },
+
+    // ── Moderation ───────────────────────────────────────────────────────────
+    // These were written by reports/deletion code but never declared, so
+    // Mongoose silently dropped them — "vendor_suspended" did nothing.
+    isSuspended: { type: Boolean, default: false, index: true },
+    suspendedAt: { type: Date, default: null },
+    suspendedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
+    suspensionReason: { type: String, default: "", maxlength: 500 },
+    isDeleted: { type: Boolean, default: false },
+    deletedAt: { type: Date, default: null },
+    removedForFraud: { type: Boolean, default: false },
+
     passwordChangedAt: { type: Date, default: null },
     // Bumped on password reset/change. Every JWT carries it ("tv"); a token
     // with an older version is rejected everywhere (see lib/authToken.js).

@@ -1,3 +1,4 @@
+import { isBanned } from "../models/bannedIdentityModel.js";
 import { logError } from "../lib/errorLog.js";
 import User from "../models/user.js";
 import bcrypt from "bcryptjs";
@@ -379,6 +380,14 @@ export const register = async (req, res) => {
       return res.status(400).json({ message: emailCheck.reason });
     }
 
+    // Accounts removed for fraud can't come back with the same email/phone
+    if (await isBanned({ email, phone })) {
+      return res.status(403).json({
+        message: "We can't create an account with these details. Contact support@smilebabahub.com.",
+        code: "IDENTITY_BANNED",
+      });
+    }
+
     // Block duplicate emails early (before hashing password)
     const existing = await User.findOne({
       email: email.trim().toLowerCase(),
@@ -453,11 +462,27 @@ export const login = async (req, res) => {
     const BAD = { message: "Incorrect email or password" };
     if (!email || !password) return res.status(400).json(BAD);
 
+    // The reason is logged on the server only (Render logs), never sent
+    // back — the client always gets the same message so nobody can probe
+    // which emails have accounts. "400 41" in the access log is this.
+    const fail = (reason) => {
+      const masked = email.replace(/^(.{2}).*(@.*)$/, "$1***$2");
+      console.warn(`[login] failed (${reason}) for ${masked}`);
+      return res.status(400).json(BAD);
+    };
+
     const user = await User.findOne({ email });
-    if (!user || !user.password) return res.status(400).json(BAD);
+    if (!user) return fail("no_account");
+    if (!user.password) return fail("no_password_social_signup");
 
     const isMatch = await bcrypt.compare(password, user.password);
-    if (!isMatch) return res.status(400).json(BAD);
+    if (!isMatch) return fail("wrong_password");
+    if (user.isSuspended || user.isDeleted) {
+      return res.status(403).json({
+        message: "This account has been suspended. Contact support@smilebabahub.com.",
+        code: "ACCOUNT_SUSPENDED",
+      });
+    }
     if (user.isActive === false) {
       return res.status(403).json({ message: "This account has been deactivated. Contact support." });
     }
