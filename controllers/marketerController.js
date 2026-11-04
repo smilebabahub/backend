@@ -11,7 +11,7 @@ import User from "../models/user.js";
 import Purchase from "../models/purchaseModel.js";
 import ReferralVisit from "../models/referralVisitModel.js";
 import { normalizePhone } from "../lib/phone.js";
-import { resolveClientIP } from "../lib/resolveIp.js";
+import { resolveClientIP } from "../lib/resolveIP.js";
 import {
   findActiveMarketer,
   referralLink,
