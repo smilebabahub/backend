@@ -193,6 +193,8 @@ const adSchema = new mongoose.Schema(
     // Set when the owner is suspended, so unsuspending brings back exactly
     // the listings that were live — not ones they had switched off.
     hiddenBySuspension: { type: Boolean, default: false },
+    // Set when the SmileBaba team listed this for a host (admin onboarding)
+    createdByAdmin: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
     isSold:    { type: Boolean, default: false },
     isPaused:  { type: Boolean, default: false },  // vendor paused (not expired)
     isFeatured:{ type: Boolean, default: false },  // admin-featured on homepage

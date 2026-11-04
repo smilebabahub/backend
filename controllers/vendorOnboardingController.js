@@ -18,6 +18,7 @@
 // for any new vendor, and nothing would have told you — the storefront
 // would just 404.
 
+import { normalizePhone } from "../lib/phone.js";
 import VendorOnboarding from "../models/vendorOnboardingModel.js";
 import User from "../models/user.js";
 import Ad from "../models/adModel.js";
@@ -234,12 +235,11 @@ export const saveStep = async (req, res) => {
         const country = clean(req.body.country, 60);
 
         if (phone) {
-          if (phone.replace(/\D/g, "").length < 7) {
-            return res.status(400).json({
-              message: "That phone number looks too short.",
-            });
+          const e164 = normalizePhone(phone, country);
+          if (!e164) {
+            return res.status(400).json({ message: "Enter a valid phone number, e.g. 024 123 4567 or +234 803 123 4567." });
           }
-          userPatch.phone = phone;
+          userPatch.phone = e164;
         }
         if (["Ghana", "Nigeria"].includes(country)) {
           userPatch.country = country;

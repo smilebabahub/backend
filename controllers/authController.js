@@ -1,4 +1,6 @@
 import { isBanned } from "../models/bannedIdentityModel.js";
+import { attachReferral } from "../lib/referral.js";
+import { normalizePhone } from "../lib/phone.js";
 import { logError } from "../lib/errorLog.js";
 import User from "../models/user.js";
 import bcrypt from "bcryptjs";
@@ -365,7 +367,13 @@ export const register = async (req, res) => {
     const username = typeof req.body.username === "string" ? req.body.username.trim() : "";
     const email = typeof req.body.email === "string" ? req.body.email.trim().toLowerCase() : "";
     const password = typeof req.body.password === "string" ? req.body.password : "";
-    const phone = typeof req.body.phone === "string" ? req.body.phone.trim() : "";
+    const rawPhone = typeof req.body.phone === "string" ? req.body.phone.trim() : "";
+    // Stored in one format (+233…/+234…) however it was typed — spaces,
+    // dashes, a leading 0 or the country code all work.
+    const phone = rawPhone ? normalizePhone(rawPhone) ?? "" : "";
+    if (rawPhone && !phone) {
+      return res.status(400).json({ message: "Enter a valid phone number, e.g. 024 123 4567 or +234 803 123 4567.", field: "phone" });
+    }
 
     if (!username || !email || !password || !phone) {
       return res.status(400).json({ message: "All fields are required" });
@@ -418,6 +426,16 @@ export const register = async (req, res) => {
         },
       ],
     });
+
+    // Referral link/code captured before signup (web stores it from
+    // /r/<code>; the app has a "referral link or code" field). Never blocks
+    // signup — an invalid or self-referral is simply ignored.
+    const ref = typeof req.body.ref === "string" ? req.body.ref : "";
+    if (ref) {
+      await attachReferral(user._id, ref, "signup").catch((e) =>
+        console.warn("[register] referral not attached:", e.message),
+      );
+    }
 
     // Country: CF header first (instant), then IP-detected geo, then default
     const cfResult = resolveCountryFromCF(req);
@@ -1016,6 +1034,23 @@ export const updateProfile = async (req, res) => {
       if (allowed[k] === undefined) delete allowed[k];
     });
 
+    // Phone numbers: one stored format, whatever was typed. Empty clears
+    // WhatsApp / store phone; the main phone can't be cleared.
+    for (const field of ["phone", "whatsapp", "storePhone"]) {
+      if (allowed[field] === undefined) continue;
+      const raw = typeof allowed[field] === "string" ? allowed[field].trim() : "";
+      if (!raw) {
+        if (field === "phone") delete allowed.phone;
+        else allowed[field] = "";
+        continue;
+      }
+      const e164 = normalizePhone(raw, req.body.country);
+      if (!e164) {
+        return res.status(400).json({ message: "Enter a valid phone number, e.g. 024 123 4567 or +234 803 123 4567.", field });
+      }
+      allowed[field] = e164;
+    }
+
     // Country switch (app Location screen / top bar, web country picker).
     // Was silently dropped before. Currency is derived server-side so a
     // client can't pair Nigeria with GHS.
@@ -1275,94 +1310,71 @@ function generateOTP() {
   return String(Math.floor(100000 + Math.random() * 900000)); // 6-digit
 }
 
-// POST /auth/resend-otp  { phone }
+// POST /auth/resend-otp   (signed in)
+// Sends a code to the SIGNED-IN user's own phone. It used to take any
+// phone number from anyone: a free way to send SMS (at our cost) to every
+// registered number, and to learn which numbers had accounts.
 export const resendOTP = async (req, res) => {
   try {
-    const { phone } = req.body;
-    if (!phone)
-      return res.status(400).json({ message: "Phone number required" });
+    const user = await User.findById(req.user.userId).select("phone country phoneVerified");
+    const phone = normalizePhone(user?.phone, user?.country);
+    if (!phone) {
+      return res.status(400).json({ message: "Add a valid phone number to your profile first." });
+    }
+    if (user.phoneVerified) return res.status(200).json({ message: "Your phone is already verified." });
 
-    // Find user by phone (any user — not just the caller)
-    const user = await User.findOne({ phone: phone.trim() });
-    if (!user)
-      return res
-        .status(404)
-        .json({ message: "No account with that phone number" });
+    const otp = String(crypto.randomInt(100000, 1000000)); // 6 digits, CSPRNG
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          otpHash: crypto.createHash("sha256").update(otp).digest("hex"),
+          otpExpiry: new Date(Date.now() + 10 * 60 * 1000),
+          otpAttempts: 0,
+        },
+      },
+    );
 
-    const otp = generateOTP();
-    const otpExpiry = new Date(Date.now() + 10 * 60 * 1000); // 10 min
-    const otpHash = crypto.createHash("sha256").update(otp).digest("hex");
-
-    await User.findByIdAndUpdate(user._id, {
-      otpHash,
-      otpExpiry,
-      otpAttempts: 0,
-    });
-
-    // Send via SMS — non-blocking
     const { sendSMS } = await import("../lib/smsService.js");
-    sendSMS(
-      phone,
-      `SmileBaba verification code: ${otp}. Valid for 10 minutes. Do not share.`,
-    ).catch((e) => console.error("[OTP SMS]", e.message));
+    sendSMS(phone, `SmileBaba verification code: ${otp}. Valid for 10 minutes. Do not share.`)
+      .catch((e) => console.error("[OTP SMS]", e.message));
 
-    res.status(200).json({ message: "OTP sent to your phone" });
+    res.status(200).json({ message: `Code sent to ••••${phone.slice(-4)}` });
   } catch (err) {
     console.error("resendOTP error:", err);
     res.status(500).json({ message: "Failed to send OTP" });
   }
 };
 
-// POST /auth/verify-otp  { phone, otp }
+// POST /auth/verify-otp  { otp }   (signed in)
 export const verifyOTP = async (req, res) => {
   try {
-    const { phone, otp } = req.body;
-    if (!phone || !otp) {
-      return res.status(400).json({ message: "Phone and OTP are required" });
-    }
+    const otp = String(req.body.otp ?? "").replace(/\D/g, "");
+    if (otp.length !== 6) return res.status(400).json({ message: "Enter the 6-digit code." });
 
-    const user = await User.findOne({ phone: phone.trim() });
-    if (!user)
-      return res
-        .status(404)
-        .json({ message: "No account with that phone number" });
-
-    // Lock out after 5 wrong attempts
+    const user = await User.findById(req.user.userId).select("otpHash otpExpiry otpAttempts");
+    if (!user) return res.status(404).json({ message: "Account not found" });
     if ((user.otpAttempts ?? 0) >= 5) {
-      return res.status(429).json({
-        message: "Too many attempts. Request a new OTP.",
-      });
+      return res.status(429).json({ message: "Too many attempts. Request a new code." });
+    }
+    if (!user.otpHash || !user.otpExpiry || new Date(user.otpExpiry) < new Date()) {
+      return res.status(400).json({ message: "That code has expired. Request a new one." });
     }
 
-    // Check expiry
-    if (!user.otpExpiry || new Date(user.otpExpiry) < new Date()) {
-      return res
-        .status(400)
-        .json({ message: "OTP has expired. Request a new one." });
+    const incoming = crypto.createHash("sha256").update(otp).digest("hex");
+    const match =
+      incoming.length === user.otpHash.length &&
+      crypto.timingSafeEqual(Buffer.from(incoming), Buffer.from(user.otpHash));
+    if (!match) {
+      await User.updateOne({ _id: user._id }, { $inc: { otpAttempts: 1 } });
+      return res.status(400).json({ message: "Incorrect code" });
     }
 
-    // Compare hash
-    const incoming = crypto
-      .createHash("sha256")
-      .update(String(otp).trim())
-      .digest("hex");
-    if (incoming !== user.otpHash) {
-      await User.findByIdAndUpdate(user._id, { $inc: { otpAttempts: 1 } });
-      return res.status(400).json({ message: "Incorrect OTP" });
-    }
-
-    // Mark phone as verified, clear OTP
-    await User.findByIdAndUpdate(user._id, {
-      phoneVerified: true,
-      otpHash: null,
-      otpExpiry: null,
-      otpAttempts: 0,
-    });
-
-    res.status(200).json({
-      message: "Phone verified successfully",
-      phoneVerified: true,
-    });
+    await User.updateOne(
+      { _id: user._id },
+      { $set: { phoneVerified: true, otpHash: null, otpExpiry: null, otpAttempts: 0 } },
+    );
+    res.status(200).json({ message: "Phone verified", phoneVerified: true });
   } catch (err) {
     console.error("verifyOTP error:", err);
     res.status(500).json({ message: "Failed to verify OTP" });

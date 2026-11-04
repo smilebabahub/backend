@@ -11,7 +11,7 @@ const adminAuditSchema = new mongoose.Schema(
     admin: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
     action: {
       type: String,
-      enum: ["suspend", "unsuspend", "remove_fraud"],
+      enum: ["suspend", "unsuspend", "remove_fraud", "onboard_host", "host_listing", "host_invite"],
       required: true,
     },
     target: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },

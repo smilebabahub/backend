@@ -6,7 +6,13 @@ import {
   getMarketerDashboard,
   validateReferralCode,
   updatePayoutDetails,
+  getMyReferral,
+  claimReferral,
+  myReferralStatus,
 } from "../controllers/marketerController.js";
+import rateLimit, { ipKeyGenerator } from "express-rate-limit";
+import { authenticate } from "../middleware/authMiddleWare.js";
+import { resolveClientIP } from "../lib/resolveIp.js";
 import { checkReferralCode } from "../controllers/paymentController.js";
 import {
   appUpdatesSSE,
@@ -14,6 +20,32 @@ import {
   triggerDeploy,
 } from "../controllers/updatesController.js";
 import jwt from "jsonwebtoken";
+
+const keyByIp = (req) => {
+  const ip = resolveClientIP(req) || req.ip || "127.0.0.1";
+  try {
+    return ipKeyGenerator(ip);
+  } catch {
+    return ip;
+  }
+};
+// Login/register used to have no limit at all — open to password guessing
+const marketerAuthLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyGenerator: keyByIp,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: "Too many attempts. Please try again in 15 minutes." },
+});
+const referralLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  keyGenerator: keyByIp,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: "Too many requests. Slow down a little." },
+});
 
 // ── Marketer auth middleware ───────────────────────────────────────────────
 const authenticateMarketer = (req, res, next) => {
@@ -24,7 +56,7 @@ const authenticateMarketer = (req, res, next) => {
   if (!token) return res.status(401).json({ message: "Not authenticated" });
 
   try {
-    const decoded = jwt.verify(token, process.env.JWT_ACCESS_SECRET);
+    const decoded = jwt.verify(token, process.env.JWT_ACCESS_SECRET, { algorithms: ["HS256"] });
     if (decoded.role !== "marketer")
       return res.status(403).json({ message: "Not a marketer account" });
     req.marketer = decoded;
@@ -37,28 +69,29 @@ const authenticateMarketer = (req, res, next) => {
 const router = express.Router();
 
 // ── Auth ───────────────────────────────────────────────────────────────────
-router.post("/register", registerMarketer);
-router.post("/login", loginMarketer);
+router.post("/register", marketerAuthLimiter, registerMarketer);
+router.post("/login", marketerAuthLimiter, loginMarketer);
 
 // ── Dashboard ──────────────────────────────────────────────────────────────
 router.get("/dashboard", authenticateMarketer, getMarketerDashboard);
 router.patch("/payout", authenticateMarketer, updatePayoutDetails);
+router.get("/me/referral", authenticateMarketer, getMyReferral); // link + QR + share text
 
-// ── Referral code validation (public — vendors call this) ──────────────────
-router.get("/referral/:code/validate", validateReferralCode);
+// ── Referral links (public validate; signed-in claim/status) ───────────────
+router.get("/referral/:code/validate", referralLimiter, validateReferralCode);
+router.post("/referral/claim", authenticate, referralLimiter, claimReferral);
+router.get("/referral/mine", authenticate, myReferralStatus);
 
-// Look up a marketer by their MongoDB _id — used by the subscription page
-// to display the name of the marketer who referred this user on a free plan.
-router.get("/referral/by-id/:id", async (req, res) => {
+// Name of a marketer by id — the subscription page shows who referred you.
+// (Imported "../models/marketer.js", which doesn't exist, so it always 500'd.)
+router.get("/referral/by-id/:id", referralLimiter, async (req, res) => {
   try {
     const { id } = req.params;
-    if (!id.match(/^[0-9a-fA-F]{24}$/)) {
-      return res.status(400).json({ message: "Invalid id" });
-    }
-    const Marketer = (await import("../models/marketer.js")).default;
+    if (!/^[0-9a-fA-F]{24}$/.test(id)) return res.status(400).json({ message: "Invalid id" });
+    const Marketer = (await import("../models/marketerModel.js")).default;
     const m = await Marketer.findById(id).select("name").lean();
     if (!m) return res.status(404).json({ message: "Marketer not found" });
-    res.json({ name: m.name });
+    res.json({ name: String(m.name).split(/\s+/)[0] });
   } catch {
     res.status(500).json({ message: "Server error" });
   }

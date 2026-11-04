@@ -1,5 +1,6 @@
 import { escapeRegex } from "../lib/sanitize.js";
 // controllers/adController.js
+import { normalizePhone } from "../lib/phone.js";
 import { logError } from "../lib/errorLog.js";
 import mongoose from "mongoose";
 import Ad from "../models/adModel.js";
@@ -55,7 +56,7 @@ const VENDOR_DETAIL_FIELDS =
   "isSubscribed subscription.plan subscription.expiresAt";
 
 /** Build the standard ad response shape — strip internal fields */
-function serializeAd(ad) {
+export function serializeAd(ad) {
   const obj = ad.toObject ? ad.toObject() : ad;
   return {
     ...obj,
@@ -228,6 +229,33 @@ function inferCountry(location, price, contact) {
   return { country: "Ghana", countryCode: "GH" };
 }
 
+
+// ── Input cleaning shared by create / update / admin-onboarding ───────────
+// Phone numbers in one format; images only over https (a javascript: or
+// http: URL in a listing could be used against buyers); sane lengths.
+export function cleanContact(contact, country) {
+  if (!contact || typeof contact !== "object") return { error: "Add a contact name and phone number." };
+  const name = typeof contact.name === "string" ? contact.name.replace(/[<>]/g, "").trim().slice(0, 80) : "";
+  const phone = normalizePhone(contact.phone, country);
+  if (!name) return { error: "Add a contact name." };
+  if (!phone) return { error: "Enter a valid contact phone number, e.g. 024 123 4567." };
+  let whatsapp = null;
+  if (contact.whatsapp) {
+    whatsapp = normalizePhone(contact.whatsapp, country);
+    if (!whatsapp) return { error: "Enter a valid WhatsApp number, or leave it empty." };
+  }
+  return { value: { name, phone, whatsapp, showPhone: contact.showPhone !== false } };
+}
+
+export function cleanImages(images) {
+  if (!Array.isArray(images)) return [];
+  return images
+    .slice(0, 10)
+    .map((i) => (typeof i === "string" ? { url: i } : i))
+    .filter((i) => i && typeof i.url === "string" && /^https:\/\/[^\s"'<>]+$/i.test(i.url) && i.url.length < 1000)
+    .map((i) => ({ url: i.url, isCover: !!i.isCover, publicId: typeof i.publicId === "string" ? i.publicId.slice(0, 200) : null }));
+}
+
 export const createAd = async (req, res) => {
   try {
     const userId = req.user.userId;
@@ -277,8 +305,22 @@ export const createAd = async (req, res) => {
       videoUrl,
     } = req.body;
 
+    // ── Validate the basics (a missing price used to crash with a 500) ──────
+    const amount = Number(price?.amount);
+    if (typeof title !== "string" || title.trim().length < 3) {
+      return res.status(400).json({ message: "Give the listing a title." });
+    }
+    if (!Number.isFinite(amount) || amount < 0 || amount > 1e10) {
+      return res.status(400).json({ message: "Enter a valid price." });
+    }
+    if (!["GHS", "NGN"].includes(price?.currency)) {
+      return res.status(400).json({ message: "Choose GHS or NGN for the price." });
+    }
+
     // ── Infer correct country — region/city/phone beats stale currency ──────
     const { country, countryCode } = inferCountry(location, price, contact);
+    const cleanedContact = cleanContact(contact, country);
+    if (cleanedContact.error) return res.status(400).json({ message: cleanedContact.error });
     const resolvedLocation = {
       ...location,
       country,
@@ -291,15 +333,15 @@ export const createAd = async (req, res) => {
       slug: null,
       category,
       attributes: attributes ?? [],
-      images: Array.isArray(images) ? images : [],
+      images: cleanImages(images),
       videoUrl: videoUrl ?? null,
       price: {
-        amount: Number(price.amount),
+        amount,
         currency: price.currency,
       },
       negotiable: negotiable ?? "not_sure",
       location: resolvedLocation,
-      contact,
+      contact: cleanedContact.value,
       delivery: delivery ?? { available: false, option: "pickup_only" },
       condition: condition ?? "not_applicable",
       tags: Array.isArray(tags)
@@ -415,8 +457,10 @@ export const getAds = async (req, res) => {
       }
     }
     const now = new Date();
-    const skip = (Number(page) - 1) * Number(limit);
-    const lim = Number(limit);
+    // Capped: ?limit=100000 used to load the whole collection in one go
+    const lim = Math.min(Math.max(Number.parseInt(limit, 10) || 20, 1), 60);
+    const pageNo = Math.min(Math.max(Number.parseInt(page, 10) || 1, 1), 500);
+    const skip = (pageNo - 1) * lim;
 
     // ── Build filter conditions ─────────────────────────────────────────────
     // All conditions collected into $and so multiple $or clauses don't clobber each other.
@@ -634,7 +678,7 @@ export const getAds = async (req, res) => {
       ads: ads.map(serializeAd),
       meta: {
         total,
-        page: Number(page),
+        page: pageNo,
         limit: lim,
         totalPages: Math.ceil(total / lim),
         hasNext: skip + ads.length < total,
@@ -745,6 +789,14 @@ export const updateAd = async (req, res) => {
         .filter(Boolean);
       await deleteImages(oldPublicIds);
     }
+
+    // Same cleaning as createAd for the fields people type
+    if (req.body.contact !== undefined) {
+      const c = cleanContact(req.body.contact, ad.location?.country);
+      if (c.error) return res.status(400).json({ message: c.error });
+      req.body.contact = c.value;
+    }
+    if (req.body.images !== undefined) req.body.images = cleanImages(req.body.images);
 
     allowed.forEach((field) => {
       if (req.body[field] !== undefined) {
@@ -934,13 +986,15 @@ export const getMyAds = async (req, res) => {
       filter["moderation.status"] = "pending";
     }
 
-    const skip = (Number(page) - 1) * Number(limit);
+    const lim = Math.min(Math.max(Number.parseInt(limit, 10) || 20, 1), 100);
+    const pageNo = Math.max(Number.parseInt(page, 10) || 1, 1);
+    const skip = (pageNo - 1) * lim;
     const total = await Ad.countDocuments(filter);
 
     const ads = await Ad.find(filter)
       .sort({ createdAt: -1 })
       .skip(skip)
-      .limit(Number(limit))
+      .limit(lim)
       .lean();
 
     const now = new Date();
@@ -995,9 +1049,9 @@ export const getMyAds = async (req, res) => {
       ads: ads.map(serializeAd),
       meta: {
         total,
-        page: Number(page),
-        limit: Number(limit),
-        totalPages: Math.ceil(total / Number(limit)),
+        page: pageNo,
+        limit: lim,
+        totalPages: Math.ceil(total / lim),
       },
       stats: {
         activeCount,
@@ -1135,10 +1189,9 @@ export const requestCallback = async (req, res) => {
     if (!name || name.length < 2) {
       return res.status(400).json({ message: "Please give your name." });
     }
-    if (!phone || phone.replace(/\D/g, "").length < 7) {
-      return res.status(400).json({
-        message: "That phone number doesn't look right.",
-      });
+    const phoneE164 = normalizePhone(phone);
+    if (!phoneE164) {
+      return res.status(400).json({ message: "Enter a valid phone number, e.g. 024 123 4567 or +234 803 123 4567." });
     }
 
     const ad = await Ad.findById(req.params.id)
@@ -1175,7 +1228,7 @@ export const requestCallback = async (req, res) => {
     // being buried under someone's bad afternoon
     const recent = await CallbackRequest.countDocuments({
       ad: ad._id,
-      phone,
+      phone: phoneE164,
       createdAt: { $gt: new Date(Date.now() - 3_600_000) },
     });
     if (recent >= 3) {
@@ -1190,7 +1243,7 @@ export const requestCallback = async (req, res) => {
       vendor: vendorId,
       requestedBy: req.user?.userId,
       name,
-      phone,
+      phone: phoneE164,
       message,
       adTitle: ad.title,
       ip: req.clientIp ?? req.ip,
@@ -1209,7 +1262,7 @@ export const requestCallback = async (req, res) => {
       userId: vendorId,
       type: "new_message",
       title: "Someone wants a call back",
-      message: `${name} asked you to call about "${ad.title}". ${phone}`,
+      message: `${name} asked you to call about "${ad.title}". ${phoneE164}`,
       actionUrl: `/vendor/callbacks`,
       actionLabel: "See the request",
       dedupeKey: `callback-${request._id}`,
@@ -1223,7 +1276,7 @@ export const requestCallback = async (req, res) => {
         subject: `Call back request — ${ad.title}`,
         message:
           `${name} would like you to call them about your listing "${ad.title}".\n\n` +
-          `Phone: ${phone}\n` +
+          `Phone: ${phoneE164}\n` +
           (message ? `\nThey said: ${message}\n` : "") +
           `\nCall them back soon — buyers who ask for a call are usually ready to buy.`,
       }).catch((e) => console.error("[callback] email:", e.message));
@@ -1250,8 +1303,8 @@ export const getMyCallbacks = async (req, res) => {
       CallbackRequest.countDocuments(filter),
       CallbackRequest.find(filter)
         .sort({ createdAt: -1 })
-        .skip((Number(page) - 1) * Number(limit))
-        .limit(Number(limit))
+        .skip((Math.max(Number.parseInt(page, 10) || 1, 1) - 1) * Math.min(Math.max(Number.parseInt(limit, 10) || 30, 1), 100))
+        .limit(Math.min(Math.max(Number.parseInt(limit, 10) || 30, 1), 100))
         .populate("ad", "title slug images coverImage price")
         .lean(),
       CallbackRequest.countDocuments({

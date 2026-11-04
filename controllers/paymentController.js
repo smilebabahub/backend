@@ -6,6 +6,12 @@ import Notification from "../models/notificationModel.js";
 import { PRICING, PLAN_NAMES } from "../config/pricing.js";
 import { findMarketerByCode } from "./marketerController.js";
 import {
+  attachReferral,
+  attributedMarketerId,
+  hasPaidSubscription,
+  findActiveMarketer,
+} from "../lib/referral.js";
+import {
   initializeGatewayPayment,
   verifyGatewayPayment,
   verifyWebhookSignature,
@@ -116,7 +122,7 @@ async function activateSubscription({
   const now = new Date();
   // Renewing early used to throw away the days left; extend from the
   // current expiry when it's still in the future.
-  const current = await User.findById(userId).select("subscription.expiresAt").lean();
+  const current = await User.findById(userId).select("subscription.expiresAt subscription.referredBy referral").lean();
   const curExp = current?.subscription?.expiresAt ? new Date(current.subscription.expiresAt) : null;
   const base = curExp && curExp > now ? curExp : now;
   const expiresAt =
@@ -145,7 +151,8 @@ async function activateSubscription({
         currency: payment.currency,
         startedAt: now,
         expiresAt,
-        referredBy: marketerId ?? null,
+        // Never wipe an existing attribution (e.g. marketer paused)
+        referredBy: marketerId ?? current?.subscription?.referredBy ?? null,
         status: "active",
       },
     },
@@ -204,7 +211,9 @@ async function activateSubscription({
   pushToUser(userId, "new_notification", {});
 
   // Marketer commission — skip for free plan activations.
-  // Commission fires on the first PAID activation only.
+  // Paid on EVERY paid subscription payment by a referred vendor (renewals
+  // included), as the marketer page promises. The 15% DISCOUNT is the part
+  // that's first-paid-plan-only — that's decided in initializePayment.
   if (marketerId && !freeActivation) {
     // Was: Purchase.findOne({ "commissions.txRef": txRef }) — but
     // commissions live on the Marketer, so that never matched and every
@@ -222,9 +231,11 @@ async function activateSubscription({
       const credited = await Marketer.updateOne(
         { _id: marketerId, "commissions.txRef": { $ne: txRef } },
         {
+        // totalReferrals / activeReferrals are no longer bumped here: they
+        // counted every renewal as a new referral and never went down.
+        // The dashboard now works them out from real data (and
+        // scripts/reconcileMarketers.js rewrites the stored copies).
         $inc: {
-          totalReferrals: 1,
-          activeReferrals: 1,
           [earningsField]: commission,
           [pendingField]: commission,
         },
@@ -250,14 +261,9 @@ async function activateSubscription({
       }
 
       await publish(CHANNELS.statsUpdate, { marketerId: String(marketerId) });
-      await Notification.create({
-        user: marketerId,
-        type: "boost_approved",
-        title: "New referral commission",
-        message: `You earned ${payment.currency} ${commission} from a ${title} referral.`,
-        actionUrl: "/marketer/dashboard",
-        actionLabel: "View earnings",
-      });
+      // (A Notification used to be created here with the MARKETER's id as
+      // the user — marketers don't have user accounts, so nobody ever saw
+      // it. Their dashboard updates live through the publish above.)
     }
   }
 
@@ -438,48 +444,31 @@ export const initializePayment = async (req, res) => {
       }
     }
 
-    // ── Referral code ─────────────────────────────────────────────────────────
-    // Priority:
-    //   1. Fresh code entered on this request
-    //   2. Code saved from a previous free-plan activation (upgrade path)
-    // This ensures a marketer gets commission when a referred user upgrades
-    // even if they don't re-enter the code on the upgrade screen.
+    // ── Referral ──────────────────────────────────────────────────────────────
+    // Attribution comes from the referral LINK (locked to the account at
+    // signup or when they open the link). A code typed here still works for
+    // someone who isn't attributed yet — it's attached by the same rules.
+    // Rules in lib/referral.js: one marketer per account, locked; discount
+    // on the first paid plan only; commission on every paid payment.
     let marketerId = null,
       finalAmount = baseAmount,
       discountApplied = false;
 
-    if (referralCode?.trim()) {
-      // Fresh code entered — validate it
-      const marketer = await findMarketerByCode(referralCode.trim());
-      if (marketer) {
-        marketerId = marketer._id;
-        finalAmount = applyDiscount(baseAmount, true);
-        discountApplied = true;
-      }
-    } else if (user.subscription?.referredBy) {
-      // No fresh code — inherit from previous free-plan referral
-      // Apply discount only if user has never made a paid purchase via this marketer
-      const prevPaidPurchase = await Purchase.findOne({
-        user: userId,
-        status: "successful",
-        marketerId: user.subscription.referredBy,
-        amount: { $gt: 0 },
-      }).lean();
-
-      if (!prevPaidPurchase) {
-        // First paid activation — honour the saved referral
-        marketerId = user.subscription.referredBy;
-        finalAmount = applyDiscount(baseAmount, true);
-        discountApplied = true;
-        console.log(
-          `[payment] Using saved referredBy ${marketerId} for upgrade — applying discount`,
-        );
-      } else {
-        // Already paid once via this marketer — still attribute but no extra discount
-        marketerId = user.subscription.referredBy;
-        console.log(
-          `[payment] Using saved referredBy ${marketerId} for upgrade — no discount (already paid)`,
-        );
+    if (!attributedMarketerId(user) && typeof referralCode === "string" && referralCode.trim()) {
+      await attachReferral(userId, referralCode, "code").catch(() => null);
+    }
+    const fresh = await User.findById(userId).select("referral subscription.referredBy").lean();
+    const attributed = attributedMarketerId(fresh);
+    if (attributed) {
+      // A deactivated marketer stops earning (and stops giving discounts)
+      const active = await Marketer.exists({ _id: attributed, isActive: true });
+      if (active) {
+        marketerId = attributed;
+        const paidBefore = await hasPaidSubscription(userId);
+        if (!paidBefore && baseAmount > 0) {
+          finalAmount = applyDiscount(baseAmount, true);
+          discountApplied = true;
+        }
       }
     }
 
@@ -619,7 +608,7 @@ export const initializePayment = async (req, res) => {
       originalAmount: baseAmount,
       finalAmount,
       discountApplied,
-      discountPercent: discountApplied ? 20 : 0,
+      discountPercent: discountApplied ? Math.round(REFERRAL_DISCOUNT * 100) : 0, // was hard-coded 20
     });
   } catch (error) {
     const flwError =

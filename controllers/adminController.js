@@ -330,23 +330,51 @@ export const getMarketers = async (req, res) => {
 
 // ── PATCH /admin/marketers/:id/payout ────────────────────────────────────
 // Mark all pending commissions as paid out
+// PATCH /admin/marketers/:id/payout  { currency, reference? }
+// Marks every unpaid commission in that currency as paid, takes exactly
+// that total off the pending balance (not "set to 0", which silently ate
+// any commission credited a second earlier), and keeps a payout record.
 export const markMarketerPaidOut = async (req, res) => {
   try {
-    const { currency } = req.body;   // "GHS" | "NGN"
+    const { currency } = req.body;
     if (!["GHS", "NGN"].includes(currency)) {
       return res.status(400).json({ message: "currency must be GHS or NGN" });
     }
+    if (!/^[a-f0-9]{24}$/i.test(String(req.params.id))) {
+      return res.status(400).json({ message: "Invalid marketer id" });
+    }
+    const reference = typeof req.body.reference === "string" ? req.body.reference.replace(/[<>]/g, "").trim().slice(0, 80) : "";
     const pendingField = currency === "NGN" ? "pendingPayoutNGN" : "pendingPayoutGHS";
 
-    await Marketer.findByIdAndUpdate(req.params.id, {
-      [pendingField]:  0,
-      "commissions.$[elem].paidOut": true,
-    }, {
-      arrayFilters: [{ "elem.paidOut": false, "elem.currency": currency }],
-    });
+    const m = await Marketer.findById(req.params.id).select("commissions name").lean();
+    if (!m) return res.status(404).json({ message: "Marketer not found" });
+    const due = (m.commissions ?? []).filter((c) => !c.paidOut && c.currency === currency);
+    if (!due.length) return res.status(400).json({ message: `Nothing pending in ${currency}.` });
+    const amount = Math.round(due.reduce((t, c) => t + (Number(c.commission) || 0), 0) * 100) / 100;
+    const ids = due.map((c) => c._id);
+    const at = new Date();
 
-    res.status(200).json({ message: "Marked as paid out" });
+    // Only rows still unpaid are touched, so a double click can't pay twice
+    const r = await Marketer.updateOne(
+      { _id: m._id },
+      {
+        $set: {
+          "commissions.$[elem].paidOut": true,
+          "commissions.$[elem].paidOutAt": at,
+          "commissions.$[elem].payoutRef": reference || null,
+        },
+        $inc: { [pendingField]: -amount },
+        $push: { payouts: { amount, currency, commissions: ids.length, reference, by: req.user.userId, at } },
+      },
+      { arrayFilters: [{ "elem._id": { $in: ids }, "elem.paidOut": false }] },
+    );
+    if (!r.modifiedCount) return res.status(409).json({ message: "Already marked as paid." });
+    // Never let rounding leave a negative balance
+    await Marketer.updateOne({ _id: m._id, [pendingField]: { $lt: 0 } }, { $set: { [pendingField]: 0 } });
+
+    res.status(200).json({ message: `Recorded ${currency} ${amount.toFixed(2)} paid to ${m.name}.`, amount, commissions: ids.length });
   } catch (error) {
+    console.error("markMarketerPaidOut:", error.message);
     res.status(500).json({ message: "Failed to update payout" });
   }
 };

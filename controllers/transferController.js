@@ -5,6 +5,7 @@
 import Transfer     from "../models/transferModel.js";
 import Notification from "../models/notificationModel.js";
 import { pushToUser } from "../lib/socketHandler.js";
+import { maskPhone } from "../lib/phone.js";
 
 const sym = (c) =>
   c === "NGN" ? "₦" : c === "GHS" ? "₵" : c === "SLE" ? "Le" :
@@ -18,68 +19,104 @@ const fmt = (amount, currency) => {
   })}`;
 };
 
-// Never store a full recipient number
-const maskPhone = (p) => {
-  const s = String(p ?? "").replace(/\D/g, "");
-  return s.length > 4 ? `••••${s.slice(-4)}` : undefined;
+const CURRENCIES = new Set(["GHS", "NGN", "USD", "GBP", "EUR", "SLE", "XOF", "XAF", "KES", "ZAR", "CAD", "UGX", "TZS", "RWF", "ZMW", "LRD", "GMD"]);
+const isObjectId = (v) => /^[a-f0-9]{24}$/i.test(String(v ?? ""));
+const money = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 && n < 1e9 ? Math.round(n * 100) / 100 : undefined;
 };
+const cur = (v) => {
+  const c = String(v ?? "").toUpperCase().trim();
+  return CURRENCIES.has(c) ? c : undefined;
+};
+const text = (v, max) =>
+  typeof v === "string" ? v.replace(/<[^>]*>/g, "").replace(/[\u0000-\u001f<>]/g, "").trim().slice(0, max) : undefined;
+
+/** Keep the widget payload for support, but small and free of anything sensitive. */
+function cleanRaw(raw) {
+  if (!raw || typeof raw !== "object") return undefined;
+  const drop = /card|pan|cvv|cvc|pin|password|secret|token|account_?number|iban/i;
+  const out = {};
+  for (const [k, v] of Object.entries(raw).slice(0, 40)) {
+    if (drop.test(k)) continue;
+    if (["string", "number", "boolean"].includes(typeof v)) {
+      out[k.slice(0, 40)] = typeof v === "string" ? v.slice(0, 200) : v;
+    }
+  }
+  return out;
+}
 
 // ─── POST /transfers/record ──────────────────────────────────────────
-// Called by the hosted page AND the mobile app after Clozar's onSuccess.
-// Both may fire — upsert on payoutRef makes the second call a no-op.
+// Called by the website AND the app after Clozar's onSuccess. Both may
+// fire — the (user, payoutRef) pair makes the second call a no-op.
+//
+// What changed:
+//   · Every field is validated (amounts, currencies, name) and the
+//     recipient number goes through the shared normaliser before it's
+//     masked — "024 123 4567" and "+233241234567" give the same receipt.
+//   · A reference that belongs to SOMEONE ELSE is refused. Before, sending
+//     another user's payoutRef returned THEIR transfer (amounts, names).
+//   · The raw widget payload is trimmed and stripped of anything
+//     card/account related before storage.
 export const recordTransfer = async (req, res) => {
   try {
-    const {
-      payoutRef, sendAmount, receiveAmount,
-      sendCurrency, receiveCurrency, rate, fee,
-      recipientName, recipientPhone, raw,
-    } = req.body;
-
-    if (!payoutRef) {
-      return res.status(400).json({ message: "payoutRef is required" });
+    const b = req.body ?? {};
+    const payoutRef = String(b.payoutRef ?? "").trim();
+    if (!/^[A-Za-z0-9_\-:.]{6,100}$/.test(payoutRef)) {
+      return res.status(400).json({ message: "Missing or invalid transfer reference." });
     }
 
-    const transfer = await Transfer.findOneAndUpdate(
-      { payoutRef },
-      {
-        $setOnInsert: {
-          user:            req.user.userId,
-          provider:        "clozar",
-          payoutRef,
-          sendAmount:      Number(sendAmount) || undefined,
-          receiveAmount:   Number(receiveAmount) || undefined,
-          sendCurrency,
-          receiveCurrency,
-          rate:            Number(rate) || undefined,
-          fee:             Number(fee) || undefined,
-          recipientName,
-          recipientPhone:  maskPhone(recipientPhone),
-          status:          "completed",
-          raw,
-        },
-      },
-      { upsert: true, new: true, setDefaultsOnInsert: true },
-    );
-
-    res.status(200).json({ transfer: serialise(transfer) });
-
-    // Only notify on first insert — compare timestamps to detect it
-    const isNew =
-      Math.abs(new Date(transfer.createdAt) - new Date(transfer.updatedAt)) < 1000;
-    if (isNew) {
-      Notification.create({
-        user:        req.user.userId,
-        type:        "boost_approved",   // swap when a money type exists
-        title:       "Transfer sent",
-        message:     `${fmt(transfer.receiveAmount, transfer.receiveCurrency)} sent to ${transfer.recipientName ?? "your recipient"}.`,
-        actionUrl:   `/money/${transfer._id}`,
-        actionLabel: "View receipt",
-        dedupeKey:   `transfer-${payoutRef}`,
-      }).catch(() => {});
-      pushToUser(String(req.user.userId), "new_notification", {});
+    const existing = await Transfer.findOne({ payoutRef }).lean();
+    if (existing) {
+      if (String(existing.user) !== String(req.user.userId)) {
+        return res.status(409).json({ message: "That reference is already recorded." });
+      }
+      return res.status(200).json({ transfer: serialise(existing) });
     }
+
+    let transfer;
+    try {
+      transfer = await Transfer.create({
+        user: req.user.userId,
+        provider: "clozar",
+        payoutRef,
+        sendAmount: money(b.sendAmount),
+        receiveAmount: money(b.receiveAmount),
+        sendCurrency: cur(b.sendCurrency),
+        receiveCurrency: cur(b.receiveCurrency),
+        rate: money(b.rate),
+        fee: money(b.fee),
+        recipientName: text(b.recipientName, 80),
+        recipientPhone: maskPhone(b.recipientPhone),
+        status: "completed",
+        raw: cleanRaw(b.raw),
+      });
+    } catch (e) {
+      if (e?.code === 11000) {
+        // Both callers raced; return whatever won (if it's theirs)
+        const won = await Transfer.findOne({ payoutRef }).lean();
+        if (won && String(won.user) === String(req.user.userId)) {
+          return res.status(200).json({ transfer: serialise(won) });
+        }
+        return res.status(409).json({ message: "That reference is already recorded." });
+      }
+      throw e;
+    }
+
+    res.status(201).json({ transfer: serialise(transfer) });
+
+    Notification.create({
+      user: req.user.userId,
+      type: "boost_approved", // swap when a money type exists
+      title: "Transfer sent",
+      message: `${fmt(transfer.receiveAmount, transfer.receiveCurrency)} sent to ${transfer.recipientName ?? "your recipient"}.`,
+      actionUrl: `/money/${transfer._id}`,
+      actionLabel: "View receipt",
+      dedupeKey: `transfer-${payoutRef}`,
+    }).catch(() => {});
+    pushToUser(String(req.user.userId), "new_notification", {});
   } catch (err) {
-    console.error("[recordTransfer]", err);
+    console.error("[recordTransfer]", err.message);
     res.status(500).json({ message: "Couldn't save that transfer." });
   }
 };
@@ -87,7 +124,7 @@ export const recordTransfer = async (req, res) => {
 // ─── GET /transfers ──────────────────────────────────────────────────
 export const getMyTransfers = async (req, res) => {
   try {
-    const limit = Math.min(50, parseInt(req.query.limit, 10) || 20);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20));
     const transfers = await Transfer.find({ user: req.user.userId })
       .sort({ createdAt: -1 })
       .limit(limit)
@@ -103,6 +140,7 @@ export const getMyTransfers = async (req, res) => {
 // ─── GET /transfers/:id ──────────────────────────────────────────────
 export const getTransfer = async (req, res) => {
   try {
+    if (!isObjectId(req.params.id)) return res.status(404).json({ message: "Transfer not found" });
     const transfer = await Transfer.findById(req.params.id).lean();
     if (!transfer) return res.status(404).json({ message: "Transfer not found" });
 

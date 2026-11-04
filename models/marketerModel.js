@@ -16,6 +16,8 @@ const commissionSchema = new mongoose.Schema(
     currency: { type: String, required: true },
     txRef: { type: String, required: true },
     paidOut: { type: Boolean, default: false },
+    paidOutAt: { type: Date, default: null },
+    payoutRef: { type: String, default: null },
     createdAt: { type: Date, default: Date.now },
   },
   { _id: true },
@@ -54,6 +56,18 @@ const marketerSchema = new mongoose.Schema(
     // ── Commission history ─────────────────────────────────────────────────
     commissions: [commissionSchema],
 
+    // ── Payouts made (admin "mark paid") — the paper trail ────────────────
+    payouts: [
+      {
+        amount: { type: Number, required: true },
+        currency: { type: String, enum: ["GHS", "NGN"], required: true },
+        commissions: { type: Number, default: 0 }, // how many commission rows it covered
+        reference: { type: String, default: "" }, // MoMo / bank reference
+        by: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+        at: { type: Date, default: Date.now },
+      },
+    ],
+
     // ── Payout details ─────────────────────────────────────────────────────
     payoutMethod: {
       type: String,
@@ -83,8 +97,9 @@ marketerSchema.pre("save", async function () {
     .toUpperCase()
     .replace(/[^A-Z]/g, "")
     .slice(0, 6);
-  const random = Math.random().toString(36).substring(2, 6).toUpperCase();
-  this.referralCode = `SMB-${base}-${random}`;
+  // Unguessable enough that nobody stumbles on someone else's code
+  const random = (await import("crypto")).randomBytes(3).toString("hex").toUpperCase().slice(0, 5);
+  this.referralCode = `SMB-${base || "PARTNER"}-${random}`;
 });
 
 const Marketer =

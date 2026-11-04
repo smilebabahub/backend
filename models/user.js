@@ -316,6 +316,29 @@ const userSchema = new Schema(
     resetExpires: { type: Date, default: null },
     isActive: { type: Boolean, default: true },
 
+    // ── SmileStays host set up by the SmileBaba team ─────────────────────────
+    hostOnboarding: {
+      at: { type: Date, default: null },
+      by: { type: Schema.Types.ObjectId, ref: "User", default: null },
+      invitedAt: { type: Date, default: null },
+      note: { type: String, default: "" },
+    },
+
+    // ── Referral (marketer link) ─────────────────────────────────────────────
+    // Locked on first use — see lib/referral.js for the rules.
+    referral: {
+      marketer: { type: Schema.Types.ObjectId, ref: "Marketer", default: null, index: true },
+      code: { type: String, default: null },
+      at: { type: Date, default: null },
+      source: { type: String, enum: ["link", "code", "signup", "admin", "legacy", null], default: null },
+    },
+
+    // Phone verification (OTP). Hidden from every query unless asked for.
+    phoneVerified: { type: Boolean, default: false },
+    otpHash: { type: String, default: null, select: false },
+    otpExpiry: { type: Date, default: null, select: false },
+    otpAttempts: { type: Number, default: 0, select: false },
+
     // Set by the unsubscribe link in campaign emails. Campaigns skip these
     // people; account emails (receipts, resets, security) still go out.
     emailMarketingOptOut: { type: Boolean, default: false },

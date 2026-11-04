@@ -45,6 +45,14 @@ import {
   resumeBroadcast,
 } from "../controllers/broadcastController.js";
 import {
+  listHosts,
+  createHost,
+  getHost,
+  resendInvite,
+  createStayForHost,
+  updateStayForHost,
+} from "../controllers/adminHostController.js";
+import {
   aliexpressStatus,
   aliexpressReport,
 } from "../controllers/aliexpressAdminController.js";
@@ -79,6 +87,14 @@ router.get("/ads", getAds);
 router.post("/email/send", sendAdminEmail);
 router.post("/email/bulk", sendBulkEmail); // now creates a tracked campaign
 
+// SmileStays hosts onboarded by the team
+router.get("/hosts", listHosts);
+router.post("/hosts", createHost);
+router.get("/hosts/:id", getHost);
+router.post("/hosts/:id/invite", resendInvite);
+router.post("/hosts/:id/stays", createStayForHost);
+router.patch("/hosts/:id/stays/:adId", updateStayForHost);
+
 // AliExpress affiliate shop
 router.get("/aliexpress/status", aliexpressStatus);
 router.get("/aliexpress/report", aliexpressReport);
@@ -112,36 +128,7 @@ router.get("/broadcasts/preview", authenticate, previewAudience);
 router.post("/broadcasts", authenticate, createBroadcast);
 router.post("/broadcasts/:id/resume", authenticate, resumeBroadcast);
 
-// ── /admin/live — legacy endpoint that some clients call directly ──────────
-// Accepts ?token= query param since EventSource can't send headers.
-// Returns 204 (no content) for non-admin tokens so EventSource clients
-// receive a successful HTTP response and stop reconnecting immediately.
-import jwt from "jsonwebtoken";
-router.get(
-  "/live",
-  (req, res, next) => {
-    const rawToken =
-      req.query.token ?? req.headers.authorization?.split(" ")[1];
-    if (!rawToken)
-      return res.status(401).json({ message: "Not authenticated" });
-
-    // Try to verify as a user/admin token
-    try {
-      const decoded = jwt.verify(rawToken, process.env.JWT_ACCESS_SECRET);
-      req.user = { ...decoded, userId: decoded.userId ?? decoded.id };
-      return next(); // valid user token — proceed to requireAdmin + getLiveAnalytics
-    } catch {
-      // Not a valid user token (e.g. marketer token with different secret).
-      // Return 204 so the EventSource client treats it as "connected but empty"
-      // and stops the retry loop — far better than 401 every 4 seconds.
-      console.warn(
-        "[admin/live] non-user token blocked — returning 204 to stop retry",
-      );
-      return res.status(204).end();
-    }
-  },
-  requireAdmin,
-  getLiveAnalytics,
-);
+// (A second /admin/live handler lived here. It could never run — index.js
+// answers /smilebaba/admin/live first — so it was removed.)
 
 export default router;

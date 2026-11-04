@@ -322,9 +322,11 @@ app.get("/smilebaba/admin/live", async (req, res) => {
   if (!rawToken) return res.status(204).end();
 
   try {
-    const jwt = (await import("jsonwebtoken")).default;
-    const decoded = jwt.verify(rawToken, process.env.JWT_ACCESS_SECRET);
-    const userId = decoded.userId ?? decoded.id;
+    // Full check (expiry, logout blacklist, tokenVersion) — plain
+    // jwt.verify accepted tokens that had been signed out or revoked.
+    const { verifyAccessToken } = await import("./lib/authToken.js");
+    const decoded = await verifyAccessToken(String(rawToken));
+    const userId = decoded.userId;
     // Check if admin — import User model lazily to avoid circular deps
     const { default: User } = await import("./models/user.js");
     const user = await User.findById(userId).select("email role").lean();

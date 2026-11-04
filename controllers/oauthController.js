@@ -9,6 +9,7 @@
 import axios from "axios";
 import { OAuth2Client } from "google-auth-library";
 import User from "../models/user.js";
+import { attachReferral } from "../lib/referral.js";
 import { isBanned } from "../models/bannedIdentityModel.js";
 import { sendRegistrationEmails } from "../lib/emailService.js";
 import { logError } from "../lib/errorLog.js";
@@ -111,6 +112,11 @@ async function loginOrCreateOAuthUser({
         // No password for OAuth users
         password: null,
       });
+
+      // Referral captured before signing up with Google/Facebook
+      if (typeof req.body.ref === "string" && req.body.ref) {
+        await attachReferral(user._id, req.body.ref, "signup").catch(() => null);
+      }
 
       // Welcome email (non-blocking)
       if (email) {

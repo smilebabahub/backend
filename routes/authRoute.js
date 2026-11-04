@@ -122,8 +122,9 @@ const otpLimiter = rateLimit({
   legacyHeaders: false,
 });
 
-router.post("/resend-otp", otpLimiter, resendOTP);
-router.post("/verify-otp", otpLimiter, verifyOTP);
+// Signed-in only: verifies YOUR phone (they used to accept any number)
+router.post("/resend-otp", authenticate, otpLimiter, resendOTP);
+router.post("/verify-otp", authenticate, otpLimiter, verifyOTP);
 
 // Guest country detection — low impact, no sensitive data
 router.get("/guest-country", getGuestCountry);

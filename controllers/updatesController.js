@@ -4,6 +4,7 @@
 //   1. App version changes (new deploy → client reloads automatically)
 //   2. Marketer stats updates (commission credited → dashboard refreshes)
 
+import crypto from "crypto";
 import { CHANNELS, publish, createSubscriberClient } from "../lib/redis.js";
 
 // ── SSE origin helper ─────────────────────────────────────────────────────
@@ -104,12 +105,19 @@ export const marketerStatsSSE = async (req, res) => {
 //   curl -X POST https://api.smilebabahub.com/smilebaba/updates/deploy \
 //        -H "x-deploy-secret: YOUR_DEPLOY_SECRET"
 export const triggerDeploy = async (req, res) => {
-  const secret = req.headers["x-deploy-secret"];
-  if (secret !== process.env.DEPLOY_SECRET) {
-    return res.status(401).json({ message: "Unauthorized" });
-  }
+  // With DEPLOY_SECRET unset, `undefined !== undefined` was false, so ANYONE
+  // could broadcast a "reload now" to every open browser. Now: no secret
+  // configured → endpoint off; otherwise a constant-time comparison.
+  const expected = process.env.DEPLOY_SECRET;
+  const given = String(req.headers["x-deploy-secret"] ?? "");
+  const ok =
+    typeof expected === "string" &&
+    expected.length >= 16 &&
+    given.length === expected.length &&
+    crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+  if (!ok) return res.status(401).json({ message: "Unauthorized" });
 
-  const version = req.body.version ?? `${Date.now()}`;
+  const version = String(req.body?.version ?? Date.now()).replace(/[^\w.\-]/g, "").slice(0, 40);
 
   await publish(
     CHANNELS.appUpdate,
