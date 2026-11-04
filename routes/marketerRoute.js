@@ -12,7 +12,7 @@ import {
 } from "../controllers/marketerController.js";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { authenticate } from "../middleware/authMiddleWare.js";
-import { resolveClientIP } from "../lib/resolveIp.js";
+import { resolveClientIP } from "../lib/resolveIP.js";
 import { checkReferralCode } from "../controllers/paymentController.js";
 import {
   appUpdatesSSE,
