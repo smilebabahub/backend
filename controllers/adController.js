@@ -822,13 +822,14 @@ export const updateAd = async (req, res) => {
       "tags",
     ];
 
-    // If images are being replaced, delete the old ones from Cloudinary first
-    if (req.body.images && Array.isArray(req.body.images)) {
-      const oldPublicIds = (ad.images ?? [])
-        .map((img) => img.publicId)
-        .filter(Boolean);
-      await deleteImages(oldPublicIds);
-    }
+    // Photos the owner REMOVED are deleted from Cloudinary — after the save,
+    // and only those. The old code deleted every previous photo before
+    // saving, but the edit form sends the kept photos back too, so any edit
+    // (even just the price) destroyed photos the ad still showed. That's
+    // why some listings' images return 403/404 on Cloudinary.
+    const previousImages = (ad.images ?? []).map((img) =>
+      typeof img === "string" ? { url: img } : { url: img?.url, publicId: img?.publicId },
+    );
 
     // Same cleaning as createAd for the fields people type
     if (req.body.contact !== undefined) {
@@ -856,6 +857,21 @@ export const updateAd = async (req, res) => {
     });
 
     await ad.save();
+
+    if (Array.isArray(req.body.images)) {
+      const kept = new Set();
+      for (const img of ad.images ?? []) {
+        if (typeof img === "string") kept.add(img);
+        else {
+          if (img?.publicId) kept.add(img.publicId);
+          if (img?.url) kept.add(img.url);
+        }
+      }
+      const removed = previousImages
+        .filter((p) => p.publicId && !kept.has(p.publicId) && !(p.url && kept.has(p.url)))
+        .map((p) => p.publicId);
+      if (removed.length) deleteImages(removed).catch(() => {});
+    }
 
     res.status(200).json({
       message: "Ad updated successfully",
