@@ -20,6 +20,9 @@ import {
   submitPromotion,
   resendOTP,
   verifyOTP,
+  logoutAll,
+  secureAccount,
+  getSecurity,
 } from "../controllers/authController.js";
 import { authenticate } from "../middleware/authMiddleWare.js";
 import { googleLogin, facebookLogin } from "../controllers/oauthController.js";
@@ -132,6 +135,10 @@ router.get("/guest-country", getGuestCountry);
 // ── Protected ─────────────────────────────────────────────────────────────
 router.get("/me", authenticate, getCurrentUser);
 router.post("/logout", authenticate, logout);
+// Account-takeover tools: sign out every device; "wasn't me" email link
+router.post("/logout-all", authenticate, logoutAll);
+router.get("/security", authenticate, getSecurity);
+router.post("/secure-account", resetLimiter, secureAccount);
 
 // ── OAuth ─────────────────────────────────────────────────────────────────
 // Token is verified server-side — no redirect needed.

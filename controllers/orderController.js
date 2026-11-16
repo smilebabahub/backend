@@ -1351,6 +1351,28 @@ async function markOrderPaid({ order: stale, payment }) {
     data: { orderId: String(order._id), status: "paid" },
   }).catch(() => {});
 
+  // Vendor hears about a PAID order on every channel: push, in-app, SMS, email
+  (async () => {
+    const v = await User.findById(order.vendor).select("phone email username storeName").lean();
+    const site = (process.env.FRONTEND_URL || "https://www.smilebabahub.com").replace(/\/+$/, "");
+    const total = `${sym(order.currency)}${order.total.toLocaleString()}`;
+    if (v?.phone) {
+      sendSMS(v.phone, `SmileBaba: PAID order ${num} — ${total}. Prepare it here: ${site}/vendor/orders`).catch(() => {});
+    }
+    if (v?.email) {
+      const { sendVendorOrderEmail } = await import("../lib/emailService.js");
+      const items = (order.items ?? []).map((i) => `${i.qty ?? 1} × ${i.name ?? "item"}`).join(", ") || "Your item";
+      await sendVendorOrderEmail({
+        email: v.email,
+        name: v.storeName || v.username,
+        items: items.slice(0, 300),
+        total,
+        reference: num,
+        url: `${site}/vendor/orders`,
+      });
+    }
+  })().catch((e) => console.error("[order vendor notify]", e.message));
+
   notify({
     userId: order.vendor,
     type: "boost_approved",
@@ -1394,7 +1416,11 @@ async function notifyVendorOfNewOrder({ order, ad, vendor, currency }) {
   const itemCount = (order.items ?? []).length;
   const itemLabel = itemCount > 1 ? `${itemCount} items` : `"${ad.title}"`;
 
-  if (vendorFull?.phone) {
+  // SMS waits for payment (see markOrderPaid) — unpaid checkouts are often
+  // abandoned, and texting the vendor "new order, confirm it" for those
+  // sent them to orders they could do nothing with. Delivery requests are
+  // the exception: the courier needs to know straight away.
+  if (vendorFull?.phone && ad.category?.main === "delivery") {
     const isDelivery = ad.category?.main === "delivery";
     const smsBody = isDelivery
       ? `SmileBaba: New delivery booking! ${sym(currency)}${order.total.toLocaleString()}. ` +
@@ -1408,8 +1434,8 @@ async function notifyVendorOfNewOrder({ order, ad, vendor, currency }) {
   await notify({
     userId: vendor._id,
     type: "boost_approved",
-    title: "New order",
-    message: `${sym(currency)}${order.total.toLocaleString()} — awaiting payment confirmation.`,
+    title: "Order started",
+    message: `${sym(currency)}${order.total.toLocaleString()} — the customer is paying now. We'll tell you when it's paid.`,
     actionUrl: "/vendor/orders",
     actionLabel: "View order",
     dedupeKey: `order-${order._id}-placed`,

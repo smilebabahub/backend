@@ -359,6 +359,22 @@ const userSchema = new Schema(
     // with an older version is rejected everywhere (see lib/authToken.js).
     tokenVersion: { type: Number, default: 0 },
 
+    // ── Sign-in protection (lib/accountSecurity.js) ──────────────────────────
+    // Per-account wrong-password counter + lock, and the devices this
+    // account has signed in from (for "new sign-in" emails). Never sent to
+    // clients by serializeUser.
+    security: {
+      failedLogins: { type: Number, default: 0 },
+      lastFailedAt: { type: Date, default: null },
+      lockUntil: { type: Date, default: null },
+      lockCount: { type: Number, default: 0 },
+      lockEmailAt: { type: Date, default: null },
+      devices: {
+        type: [{ _id: false, key: String, label: String, place: String, lastSeenAt: Date }],
+        default: [],
+      },
+    },
+
     // ── Two-factor (Google Authenticator / TOTP) ─────────────────────────────
     // Secrets are AES-256-GCM encrypted (lib/totp.js) and never selected by
     // default, so no serializer or list query can leak them by accident.

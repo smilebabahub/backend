@@ -140,6 +140,9 @@ const adSchema = new mongoose.Schema(
     // e.g. cars: brand, year, mileage | phones: storage, ram | food: portion, spice
     attributes: [attributeSchema],
 
+    // SmileStays: most guests allowed at once (bookings above this are refused)
+    maxGuests: { type: Number, min: 1, max: 500, default: null },
+
     // ── Location ─────────────────────────────────────────────────────────
     location: { type: locationSchema, required: true },
 
@@ -213,7 +216,14 @@ const adSchema = new mongoose.Schema(
   },
   {
     timestamps: true, // createdAt, updatedAt
-    toJSON:     { virtuals: true },
+    toJSON: {
+      virtuals: true,
+      transform(_doc, ret) {
+        const c = ret?.location?.country;
+        if (ret?.price && (c === "Nigeria" || c === "Ghana")) ret.price.currency = c === "Nigeria" ? "NGN" : "GHS";
+        return ret;
+      },
+    },
     toObject:   { virtuals: true },
   }
 );
@@ -247,6 +257,12 @@ function attachCover(res) {
   for (const d of docs) {
     if (d && typeof d === "object" && "images" in d && d.coverImage == null) {
       d.coverImage = coverOf(d.images);
+    }
+    // Price label always follows the listing's country (see
+    // scripts/fixAdCurrency.js for the stored data)
+    if (d?.price && typeof d.price === "object" && d.location?.country) {
+      const want = d.location.country === "Nigeria" ? "NGN" : d.location.country === "Ghana" ? "GHS" : null;
+      if (want) d.price.currency = want;
     }
   }
 }

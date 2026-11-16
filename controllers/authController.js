@@ -28,6 +28,14 @@ import {
 } from "../lib/authToken.js";
 import axios from "axios";
 import { cancelDeletionOnLogin } from "./supportController.js";
+import {
+  lockedMinutes,
+  afterSignIn,
+  afterFailedPassword,
+  passwordProblem,
+  readSecureAccountToken,
+  signOutEverywhere,
+} from "../lib/accountSecurity.js";
 
 // ── Real IP + Country resolution ───────────────────────────────────────────
 // Cloudflare sets two headers we can use directly — no Geoapify call needed:
@@ -378,9 +386,8 @@ export const register = async (req, res) => {
     if (!username || !email || !password || !phone) {
       return res.status(400).json({ message: "All fields are required" });
     }
-    if (password.length < 8) {
-      return res.status(400).json({ message: "Use at least 8 characters for your password." });
-    }
+    const weak = passwordProblem(password, { email, username });
+    if (weak) return res.status(400).json({ message: weak, field: "password" });
 
     // Validate email — format, disposable domain, DNS MX record
     const emailCheck = await validateEmail(email);
@@ -477,7 +484,11 @@ export const login = async (req, res) => {
     // caller whether the email existed.
     const email = typeof req.body.email === "string" ? req.body.email.trim().toLowerCase() : "";
     const password = typeof req.body.password === "string" ? req.body.password : "";
-    const BAD = { message: "Incorrect email or password" };
+    // One message for every failure (wrong password, no account, locked),
+    // so nobody can tell which emails exist or whether a lock is on.
+    const BAD = {
+      message: "Incorrect email or password. After several wrong tries sign-in pauses for a while — use \"Forgot password\" if you're stuck.",
+    };
     if (!email || !password) return res.status(400).json(BAD);
 
     // The reason is logged on the server only (Render logs), never sent
@@ -493,8 +504,16 @@ export const login = async (req, res) => {
     if (!user) return fail("no_account");
     if (!user.password) return fail("no_password_social_signup");
 
+    // Per-account lockout: attackers rotate IPs, so the IP limit alone
+    // isn't enough. While locked we don't even check the password, so a
+    // lucky guess during the lock can't be confirmed.
+    if (lockedMinutes(user)) return fail("locked");
+
     const isMatch = await bcrypt.compare(password, user.password);
-    if (!isMatch) return fail("wrong_password");
+    if (!isMatch) {
+      const r = await afterFailedPassword(user);
+      return fail(r.locked ? `wrong_password_now_locked_${r.minutes}m` : "wrong_password");
+    }
     if (user.isSuspended || user.isDeleted) {
       return res.status(403).json({
         message: "This account has been suspended. Contact support@smilebabahub.com.",
@@ -510,6 +529,8 @@ export const login = async (req, res) => {
     // too. No cookies, no tokens yet — just a 5-minute challenge the
     // client sends back with the code to POST /auth/2fa/verify-login.
     if (user.twoFactor?.enabled) {
+      // Password was right — reset the counter; the 2FA step has its own lock
+      await User.updateOne({ _id: user._id }, { $set: { "security.failedLogins": 0 } }).catch(() => {});
       const country = await resolveCountryForUser(req, user).catch(() => undefined);
       return res.status(200).json({
         requires2FA: true,
@@ -573,9 +594,82 @@ export const login = async (req, res) => {
       ...tokens,
       user: serializeUser(updatedUser, liveCountry),
     });
+
+    // New-device alert, lockout reset, loginHistory cap (after the response)
+    geoPromise.then((g) => afterSignIn(updatedUser, req, [g?.city, g?.country || liveCountry].filter(Boolean).join(", ")));
   } catch (error) {
     console.error(error);
     res.status(500).json({ message: "Server error" });
+  }
+};
+
+// ── GET /auth/security — recent devices for the account security screen ──
+export const getSecurity = async (req, res) => {
+  try {
+    const u = await User.findById(req.user.userId).select("security.devices twoFactor.enabled passwordChangedAt").lean();
+    if (!u) return res.status(404).json({ message: "User not found" });
+    res.json({
+      devices: (u.security?.devices ?? []).map((d) => ({ label: d.label, place: d.place, lastSeenAt: d.lastSeenAt })),
+      twoFactorEnabled: !!u.twoFactor?.enabled,
+      passwordChangedAt: u.passwordChangedAt ?? null,
+    });
+  } catch (err) {
+    res.status(500).json({ message: "Server error" });
+  }
+};
+
+// ── POST /auth/logout-all — sign out of every device ──────────────────────
+// This device signs out too; the client sends the person to the login page.
+export const logoutAll = async (req, res) => {
+  try {
+    await signOutEverywhere(req.user.userId);
+    const opts = cookieOptions();
+    res.clearCookie("accessToken", opts);
+    res.clearCookie("refreshToken", opts);
+    res.json({ message: "You've been signed out on every device." });
+  } catch (err) {
+    console.error("[logoutAll]", err);
+    res.status(500).json({ message: "Couldn't sign out everywhere. Please try again." });
+  }
+};
+
+// ── POST /auth/secure-account { token } — from the "wasn't me" email ─────
+// Signs out everywhere and forces a new password before anyone gets back in.
+// The link only works while the account is on the tokenVersion it was made
+// for, so it can't be replayed after use.
+export const secureAccount = async (req, res) => {
+  const BAD = { message: "This link has expired or was already used. Sign in and change your password, or use Forgot password.", code: "INVALID_TOKEN" };
+  try {
+    const t = readSecureAccountToken(req.body?.token);
+    if (!t) return res.status(400).json(BAD);
+    const user = await User.findById(t.userId).select("tokenVersion email username");
+    if (!user || (user.tokenVersion ?? 0) !== t.tokenVersion) return res.status(400).json(BAD);
+
+    await signOutEverywhere(user._id);
+    // Make the old password useless until they reset it via email
+    const resetToken = crypto.randomBytes(32).toString("hex");
+    await User.updateOne(
+      { _id: user._id },
+      {
+        $set: {
+          password: await bcrypt.hash(crypto.randomBytes(32).toString("hex"), 10),
+          passwordResetToken: crypto.createHash("sha256").update(resetToken).digest("hex"),
+          passwordResetExpires: Date.now() + 60 * 60 * 1000,
+          passwordChangedAt: new Date(),
+          "security.lockUntil": null,
+          "security.failedLogins": 0,
+        },
+      },
+    );
+    console.warn(`[secureAccount] owner secured account ${String(user._id)}`);
+    // Straight to choosing a new password — the link is single use
+    res.json({
+      message: "Done. Everyone has been signed out and your old password no longer works. Choose a new one now.",
+      resetToken,
+    });
+  } catch (err) {
+    console.error("[secureAccount]", err);
+    res.status(500).json({ message: "Something went wrong. Please try again." });
   }
 };
 
@@ -747,11 +841,8 @@ export const resetPassword = async (req, res) => {
       return res.status(400).json({ message: "Missing token or password." });
     }
  
-    if (String(password).length < 8) {
-      return res.status(400).json({
-        message: "Use at least 8 characters.",
-      });
-    }
+    const weakReset = passwordProblem(String(password));
+    if (weakReset) return res.status(400).json({ message: weakReset });
  
     const hashedToken = crypto
       .createHash("sha256")
@@ -789,6 +880,10 @@ export const resetPassword = async (req, res) => {
     // schema, so it did nothing.)
     user.tokenVersion = (user.tokenVersion ?? 0) + 1;
     user.passwordChangedAt = new Date();
+    // A reset proves ownership — lift any sign-in lock
+    user.set("security.lockUntil", null);
+    user.set("security.failedLogins", 0);
+    user.set("security.lockCount", 0);
  
     await user.save();
     forgetTokenVersion(user._id);
@@ -1095,11 +1190,8 @@ export const changePassword = async (req, res) => {
     if (!currentPassword || !newPassword) {
       return res.status(400).json({ message: "Both passwords are required" });
     }
-    if (newPassword.length < 8) {
-      return res
-        .status(400)
-        .json({ message: "New password must be at least 8 characters" });
-    }
+    const weakNew = passwordProblem(newPassword);
+    if (weakNew) return res.status(400).json({ message: weakNew });
 
     const user = await User.findById(userId).select("password tokenVersion role");
     if (!user) return res.status(404).json({ message: "User not found" });

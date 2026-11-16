@@ -74,6 +74,7 @@ const bookingSchema = new mongoose.Schema(
         "checked_out",
         "cancelled",
         "refunded",
+        "expired", // unpaid request whose 15-minute hold ran out
       ],
       default: "pending",
       index: true,

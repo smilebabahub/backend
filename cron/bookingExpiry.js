@@ -1,13 +1,14 @@
 // cron/bookingExpiry.js
-// Hourly: cancel unpaid bookings whose 30-minute payment hold lapsed more
-// than a day ago. Availability already ignores lapsed holds — this just
-// tidies them so guests and hosts don't see stale "pending" requests.
+// Every 5 minutes: unpaid booking requests whose 15-minute payment hold has
+// run out become "expired", so they stop showing as pending to hosts and
+// guests. (Availability already ignores lapsed holds — nights are free for
+// other guests the moment the hold ends.)
 
 import cron from "node-cron";
 import { expireStaleBookings } from "../controllers/bookingController.js";
 
 export function startBookingExpiryCron() {
-  cron.schedule("17 * * * *", () => {
+  cron.schedule("*/5 * * * *", () => {
     expireStaleBookings().catch((e) => console.error("[cron bookingExpiry]", e.message));
   });
 }

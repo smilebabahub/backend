@@ -32,6 +32,7 @@ import {
   forgetTokenVersion,
 } from "../lib/authToken.js";
 import { issueSession, serializeUser } from "./authController.js";
+import { afterSignIn } from "../lib/accountSecurity.js";
 import { cancelDeletionOnLogin } from "./supportController.js";
 
 const SETUP_TTL_MS = 15 * 60 * 1000;
@@ -275,6 +276,7 @@ export const twoFactorVerifyLogin = async (req, res) => {
 
     // Same promise as a normal login: signing in cancels a pending deletion
     cancelDeletionOnLogin(fresh._id).catch(() => {});
+    afterSignIn(fresh, req, challenge.country ?? "");
   } catch (err) {
     console.error("[2fa verify-login]", err);
     res.status(500).json({ message: "Something went wrong. Please try again." });

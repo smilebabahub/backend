@@ -3,7 +3,7 @@ import { escapeRegex } from "../lib/sanitize.js";
 import { normalizePhone } from "../lib/phone.js";
 import { logError } from "../lib/errorLog.js";
 import mongoose from "mongoose";
-import Ad from "../models/adModel.js";
+import Ad, { coverOf } from "../models/adModel.js";
 import CallbackRequest from "../models/callbackRequestModel.js";
 import { notify } from "../lib/notify.js";
 import { sendAdminDirectEmail } from "../lib/emailService.js";
@@ -69,8 +69,10 @@ export function serializeAd(ad) {
       : null,
     planPriority: obj.subscription?.planPriority ?? 0,
     plan: obj.subscription?.plan ?? "Basic",
-    coverImage:
-      obj.images?.find((i) => i.isCover)?.url ?? obj.images?.[0]?.url ?? null,
+    // coverOf handles images stored as plain URL strings too (some admin
+    // onboarded stays) — the old version returned null for those, so the
+    // SmileStays grid showed no pictures.
+    coverImage: coverOf(obj.images),
   };
 }
 
@@ -256,9 +258,26 @@ export function cleanImages(images) {
     .map((i) => ({ url: i.url, isCover: !!i.isCover, publicId: typeof i.publicId === "string" ? i.publicId.slice(0, 200) : null }));
 }
 
+// SmileStays categories. Posting a stay needs no vendor subscription and
+// doesn't count against a plan's listing limit (the 5% booking commission
+// is how SmileStays earns).
+export const STAY_CATS = new Set(["apartments", "properties", "hotels", "stays"]);
+const COUNTRY_CURRENCY = { Ghana: "GHS", Nigeria: "NGN" };
+const STAY_LISTING_DAYS = 365;
+
+/** "Up to N guests" for a stay — from maxGuests or an attribute. */
+export function readMaxGuests(body) {
+  const fromAttr = Array.isArray(body?.attributes)
+    ? body.attributes.find((a) => ["maxGuests", "max guests", "guests"].includes(String(a?.key)))?.value
+    : undefined;
+  const n = Number.parseInt(body?.maxGuests ?? fromAttr, 10);
+  return Number.isFinite(n) && n >= 1 && n <= 500 ? n : null;
+}
+
 export const createAd = async (req, res) => {
   try {
     const userId = req.user.userId;
+    const isStay = STAY_CATS.has(String(req.body?.category?.main ?? "").toLowerCase());
 
     const user = await User.findById(userId).select("role subscription");
     if (!user) return res.status(404).json({ message: "User not found" });
@@ -268,12 +287,14 @@ export const createAd = async (req, res) => {
     const expiresAt = getExpiryDate(planId);
 
     // ── Plan limit check — count active listings ──────────────────────────
+    // Stays are exempt, and don't use up a vendor's product slots either.
     const limit = getPlanLimit(planId);
-    if (isFinite(limit)) {
+    if (!isStay && isFinite(limit)) {
       const activeCount = await Ad.countDocuments({
         postedBy: userId,
         isActive: true,
         expiresAt: { $gt: new Date() },
+        "category.main": { $nin: [...STAY_CATS] },
       });
       if (activeCount >= limit) {
         return res.status(403).json({
@@ -319,6 +340,14 @@ export const createAd = async (req, res) => {
 
     // ── Infer correct country — region/city/phone beats stale currency ──────
     const { country, countryCode } = inferCountry(location, price, contact);
+    // Currency always follows the listing's country (₵ in Ghana, ₦ in
+    // Nigeria) — a Nigerian stay priced "GHS" by mistake showed as ₵.
+    const listingCurrency = COUNTRY_CURRENCY[country] ?? price.currency;
+
+    const maxGuests = isStay ? readMaxGuests(req.body) : null;
+    if (isStay && !maxGuests) {
+      return res.status(400).json({ message: "How many guests can stay? Enter the maximum number of guests.", field: "maxGuests" });
+    }
     const cleanedContact = cleanContact(contact, country);
     if (cleanedContact.error) return res.status(400).json({ message: cleanedContact.error });
     const resolvedLocation = {
@@ -337,8 +366,9 @@ export const createAd = async (req, res) => {
       videoUrl: videoUrl ?? null,
       price: {
         amount,
-        currency: price.currency,
+        currency: listingCurrency,
       },
+      ...(isStay ? { maxGuests } : {}),
       negotiable: negotiable ?? "not_sure",
       location: resolvedLocation,
       contact: cleanedContact.value,
@@ -354,15 +384,15 @@ export const createAd = async (req, res) => {
           : [],
       subscription: {
         plan: planId,
-        package: planName,
+        package: isStay ? "SmileStays" : planName,
         startedAt: new Date(),
-        expiresAt,
-        listingDays: getPlanDurationDays(planId),
+        expiresAt: isStay ? new Date(Date.now() + STAY_LISTING_DAYS * 86400_000) : expiresAt,
+        listingDays: isStay ? STAY_LISTING_DAYS : getPlanDurationDays(planId),
       },
       moderation: { status: "approved" },
       isActive: true,
       postedBy: userId,
-      expiresAt,
+      expiresAt: isStay ? new Date(Date.now() + STAY_LISTING_DAYS * 86400_000) : expiresAt,
     });
 
     res.status(201).json({
@@ -440,7 +470,9 @@ export const getAds = async (req, res) => {
       !userId &&
       !postedBy &&
       !vendorTier &&
-      !leaf;
+      !leaf &&
+      req.query.includeStays !== "1" &&
+      req.query.excludeStays !== "1";
 
     if (isSimpleFeed) {
       const key = feedCacheKey({
@@ -496,6 +528,14 @@ export const getAds = async (req, res) => {
 
     // Category accepts one value or a comma-separated list. A single value
     // behaves exactly as before, so nothing existing changes.
+    // No category asked for = the general Marketplace feed. SmileStays
+    // has its own section, so stays stay out of it (search still finds
+    // everything; ?includeStays=1 opts back in).
+    // ?excludeStays=1 (Marketplace page/search) keeps them out even when
+    // searching.
+    if ((!category && !search && req.query.includeStays !== "1") || (!category && req.query.excludeStays === "1")) {
+      baseFilter["category.main"] = { $nin: [...STAY_CATS] };
+    }
     if (category) {
       const cats = String(category)
         .split(",")
@@ -797,6 +837,17 @@ export const updateAd = async (req, res) => {
       req.body.contact = c.value;
     }
     if (req.body.images !== undefined) req.body.images = cleanImages(req.body.images);
+    if (STAY_CATS.has(String(ad.category?.main ?? "")) && (req.body.maxGuests !== undefined || req.body.attributes !== undefined)) {
+      const mg = readMaxGuests(req.body);
+      if (req.body.maxGuests !== undefined && !mg) {
+        return res.status(400).json({ message: "Enter the maximum number of guests (1 or more)." });
+      }
+      if (mg) ad.maxGuests = mg;
+    }
+    if (req.body.price && typeof req.body.price === "object") {
+      const cur = COUNTRY_CURRENCY[ad.location?.country];
+      if (cur) req.body.price = { ...req.body.price, currency: cur };
+    }
 
     allowed.forEach((field) => {
       if (req.body[field] !== undefined) {

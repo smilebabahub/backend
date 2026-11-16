@@ -14,6 +14,7 @@ import { isBanned } from "../models/bannedIdentityModel.js";
 import { sendRegistrationEmails } from "../lib/emailService.js";
 import { logError } from "../lib/errorLog.js";
 import { serializeUser, issueSession } from "./authController.js";
+import { afterSignIn } from "../lib/accountSecurity.js";
 import { signTwoFactorChallenge } from "../lib/authToken.js";
 
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
@@ -148,6 +149,7 @@ async function loginOrCreateOAuthUser({
       });
     }
     const tokens = issueSession(req, res, user);
+    afterSignIn(user, req, liveCountry ?? "");
 
     return res.status(200).json({
       message: "Login successful",

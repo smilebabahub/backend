@@ -320,6 +320,8 @@ function readStay(b, host, { partial = false } = {}) {
     const n = Number.parseInt(b[key], 10);
     if (!Number.isFinite(n) || n < 0 || n > max) return { error: `Check the number of ${key === "maxGuests" ? "guests" : key}.` };
     attrs.push({ key, value: n });
+    // Booking enforces the top-level field (bookingController.priceStay)
+    if (key === "maxGuests" && n >= 1) out.maxGuests = n;
   }
   if (attrs.length) out.attributes = attrs;
   if (b.amenities !== undefined) {

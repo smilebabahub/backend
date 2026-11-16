@@ -1,7 +1,6 @@
 // routes/bookingRoute.js
 import express from "express";
 import authMiddleware from "../middleware/authMiddleWare.js";
-import { requireVendor } from "../middleware/requireVendo.js";
 import {
   getMyBookings,
   getVendorBookings,
@@ -28,7 +27,9 @@ router.post("/webhook", bookingWebhook);
 
 // ── Lists ────────────────────────────────────────────────────────────
 router.get("/my", authMiddleware, getMyBookings);
-router.get("/vendor", authMiddleware, requireVendor, getVendorBookings);
+// Hosts: no vendor subscription needed. Both handlers only ever touch
+// bookings where vendor === the signed-in user.
+router.get("/vendor", authMiddleware, getVendorBookings);
 
 // ── Create and pay ───────────────────────────────────────────────────
 router.post("/", authMiddleware, createBooking);
@@ -40,7 +41,7 @@ router.post("/:id/confirm-checkin", authMiddleware, confirmCheckIn);
 router.post("/:id/cancel", authMiddleware, cancelBooking);
 
 // ── Host actions ─────────────────────────────────────────────────────
-router.patch("/:id/status", authMiddleware, requireVendor, updateBookingStatus);
+router.patch("/:id/status", authMiddleware, updateBookingStatus);
 
 // ── Detail — LAST, so /my, /vendor, /verify aren't matched as an id ──
 router.get("/:id", authMiddleware, getSingleBooking);

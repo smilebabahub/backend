@@ -72,8 +72,13 @@ const sym = (c) => (c === "NGN" ? "₦" : "₵");
 const HOLDING = ["pending", "paid", "confirmed", "checked_in"];
 const PAID_HOLDING = ["paid", "confirmed", "checked_in"];
 
-/** How long an unpaid booking keeps its dates. */
-const HOLD_MS = 30 * 60 * 1000;
+/**
+ * How long an unpaid booking keeps its dates. Short on purpose: a guest
+ * who starts booking and never pays must not lock the host's calendar.
+ * After this the nights are free for anyone, and the cron below marks
+ * the request "expired" within 5 minutes.
+ */
+const HOLD_MS = 15 * 60 * 1000;
 
 /**
  * Mongo filter for "this booking is currently holding its dates":
@@ -87,7 +92,7 @@ function holdingClause(now = new Date()) {
       { status: "pending", holdUntil: { $gt: now } },
       {
         status: "pending",
-        holdUntil: { $exists: false },
+        holdUntil: null,
         createdAt: { $gt: new Date(now.getTime() - HOLD_MS) },
       },
     ],
@@ -155,7 +160,9 @@ function priceStay({ ad, checkIn, checkOut, guests = 1 }) {
     );
   }
 
-  const maxGuests = Number(ad?.maxGuests ?? attrNumber(ad, "guests") ?? 0);
+  const maxGuests = Number(
+    ad?.maxGuests ?? attrNumber(ad, "maxGuests") ?? attrNumber(ad, "max guests") ?? attrNumber(ad, "guests") ?? 0,
+  );
   const g = Math.max(1, parseInt(guests, 10) || 1);
   if (maxGuests > 0 && g > maxGuests) {
     throw coded(
@@ -321,6 +328,9 @@ export const getMyBookings = async (req, res) => {
         vendor: b.vendor?.storeName ?? b.vendor?.username ?? "Unknown host",
         vendorId: b.vendor?._id ? String(b.vendor._id) : null,
         adId: b.ad?._id ? String(b.ad._id) : null,
+        // Unpaid (or just expired): the app shows "Finish paying"
+        canPay: ["pending", "expired"].includes(b.status),
+        holdUntil: b.status === "pending" ? (b.holdUntil ?? null) : null,
         createdAt: b.createdAt,
       })),
     });
@@ -338,14 +348,18 @@ export const getVendorBookings = async (req, res) => {
     const { status, page = 1, limit = 20 } = req.query;
     const filter = { vendor: req.user.userId };
     if (status && status !== "all") filter.status = status;
+    // Expired (never-paid) requests are noise for hosts unless they ask
+    else if (status !== "all") filter.status = { $ne: "expired" };
 
-    const skip = (Number(page) - 1) * Number(limit);
+    const lim = Math.min(Math.max(Number.parseInt(limit, 10) || 20, 1), 100);
+    const pageNo = Math.max(Number.parseInt(page, 10) || 1, 1);
+    const skip = (pageNo - 1) * lim;
     const [total, bookings] = await Promise.all([
       Booking.countDocuments(filter),
       Booking.find(filter)
         .sort({ createdAt: -1 })
         .skip(skip)
-        .limit(Number(limit))
+        .limit(lim)
         .populate("guest", "username phone")
         .populate("ad", "title coverImage images")
         .lean(),
@@ -372,9 +386,19 @@ export const getVendorBookings = async (req, res) => {
         // The guest's number unlocks once they've paid — an unpaid
         // enquiry is not a free lead.
         guestPhone: b.status === "pending" ? "" : (b.guest?.phone ?? ""),
+        // Lets the host screen say "Awaiting payment · expires in 12 min"
+        awaitingPayment: b.status === "pending",
+        holdUntil: b.status === "pending" ? (b.holdUntil ?? null) : null,
+        // What the host can do right now (the server enforces the same)
+        actions:
+          b.status === "pending" ? ["cancelled"]
+          : b.status === "paid" ? ["confirmed", "cancelled"]
+          : b.status === "confirmed" ? ["checked_in", "cancelled"]
+          : b.status === "checked_in" ? ["checked_out"]
+          : [],
         createdAt: b.createdAt,
       })),
-      meta: { total, page: Number(page), limit: Number(limit) },
+      meta: { total, page: pageNo, limit: lim },
     });
   } catch (err) {
     console.error("getVendorBookings error:", err);
@@ -500,6 +524,32 @@ export const createBooking = async (req, res) => {
       return res.status(400).json({ message: err.message, code: err.code });
     }
 
+    // ── Same guest trying again (app closed, payment page abandoned) ──
+    // Reuse their own unpaid request instead of stacking a second hold
+    // on the same nights — that used to lock the dates against THEM.
+    const mine = await Booking.findOne({
+      guest: guestId,
+      ad: adId,
+      status: "pending",
+      checkIn: stay.checkIn,
+      checkOut: stay.checkOut,
+    });
+    if (mine) {
+      mine.guests = stay.guests;
+      mine.nightlyRate = stay.nightlyRate;
+      mine.totalPrice = stay.subtotal;
+      mine.commissionAmount = stay.commissionAmount;
+      mine.vendorPayout = stay.vendorPayout;
+      mine.holdUntil = new Date(Date.now() + HOLD_MS);
+      await mine.save();
+      return res.status(200).json({ message: "Booking resumed", booking: serialise(mine), resumed: true });
+    }
+    // Any other unpaid request of theirs on this place is replaced
+    await Booking.updateMany(
+      { guest: guestId, ad: adId, status: "pending" },
+      { $set: { status: "expired", cancelledAt: new Date(), cancelledBy: "system" } },
+    );
+
     // ── Hold the dates ───────────────────────────────────────────────
     const free = await checkAvailability({
       adId,
@@ -560,33 +610,11 @@ export const createBooking = async (req, res) => {
       booking: serialise(booking),
     });
 
-    // ── Tell the host ────────────────────────────────────────────────
-    const vendor = await User.findById(ad.postedBy._id)
-      .select("phone username")
-      .lean();
-
-    if (vendor?.phone) {
-      sendSMS(
-        vendor.phone,
-        `SmileBaba: New booking for "${booking.propertyName}" — ` +
-          `${sym(currency)}${stay.subtotal.toLocaleString()} for ${stay.nights} night${stay.nights === 1 ? "" : "s"}. ` +
-          `Check-in: ${fmtDate(stay.checkIn)}, Check-out: ${fmtDate(stay.checkOut)}. ` +
-          `Confirm at: https://smilebabahub.com/vendor/orders`,
-      ).catch((e) => console.error("[SMS booking]", e.message));
-    }
-
-    notify({
-      userId: ad.postedBy._id,
-      type: "boost_approved",
-      title: "New booking request",
-      message:
-        `${stay.nights} night${stay.nights === 1 ? "" : "s"} at ${booking.propertyName} — ` +
-        `${sym(currency)}${stay.subtotal.toLocaleString()}. Awaiting payment.`,
-      actionUrl: "/vendor/bookings",
-      actionLabel: "View booking",
-      dedupeKey: `booking-${booking._id}-placed`,
-      data: { bookingId: String(booking._id) },
-    }).catch(() => {});
+    // The host is NOT messaged yet: an unpaid request is just a guest
+    // looking at the payment page. The host gets push + email + SMS the
+    // moment it's paid (markBookingPaid → notifyHostOfPaidBooking). The
+    // old "New booking — confirm it" SMS for unpaid requests sent hosts
+    // to bookings they could never confirm.
   } catch (err) {
     console.error("createBooking error:", err);
     res.status(500).json({ message: "Failed to create booking" });
@@ -604,9 +632,13 @@ export const initBookingPayment = async (req, res) => {
     if (String(booking.guest) !== String(req.user.userId)) {
       return res.status(403).json({ message: "Not authorised" });
     }
-    if (booking.status !== "pending") {
+    // An expired request can be revived if the nights are still free
+    if (!["pending", "expired"].includes(booking.status)) {
       return res.status(409).json({
-        message: "This booking has already been paid for.",
+        message:
+          booking.status === "cancelled"
+            ? "This booking was cancelled. Please book again."
+            : "This booking has already been paid for.",
         currentStatus: booking.status,
       });
     }
@@ -641,7 +673,12 @@ export const initBookingPayment = async (req, res) => {
 
     const tx_ref = `${stayRefPrefix(booking._id)}${Date.now()}`;
     booking.flwTxRef = tx_ref;
-    booking.holdUntil = new Date(Date.now() + HOLD_MS); // fresh 30 min to pay
+    booking.holdUntil = new Date(Date.now() + HOLD_MS); // fresh 15 min to pay
+    if (booking.status === "expired") {
+      booking.status = "pending";
+      booking.cancelledAt = undefined;
+      booking.cancelledBy = undefined;
+    }
     await booking.save();
 
     const frontendBase = (
@@ -721,7 +758,7 @@ export const verifyBookingPayment = async (req, res) => {
       return res.status(403).json({ message: "Not authorised" });
     }
 
-    if (booking.status !== "pending") {
+    if (!["pending", "expired"].includes(booking.status)) {
       const settled = ["paid", "confirmed", "checked_in", "checked_out"].includes(booking.status);
       return res.status(200).json({
         status: settled ? "paid" : booking.status,
@@ -797,7 +834,8 @@ export const bookingWebhook = async (req, res) => {
     }
 
     const booking = await Booking.findById(meta.bookingId);
-    if (!booking || booking.status !== "pending") return res.status(200).end();
+    // "expired" too: a guest can finish paying a few minutes late
+    if (!booking || !["pending", "expired"].includes(booking.status)) return res.status(200).end();
 
     // Don't take the webhook body's word for the amount — ask Flutterwave.
     let payment;
@@ -842,6 +880,7 @@ export const updateBookingStatus = async (req, res) => {
     // Allowed host moves. Before, anything went — a cancelled or refunded
     // booking could be "confirmed" again, a checked-out one re-opened.
     const NEXT = {
+      // Unpaid: the host can release the dates, nothing else
       pending: ["cancelled"],
       paid: ["confirmed", "cancelled"],
       confirmed: ["checked_in", "cancelled"],
@@ -851,7 +890,9 @@ export const updateBookingStatus = async (req, res) => {
       return res.status(409).json({
         message:
           booking.status === "pending"
-            ? "This booking hasn't been paid for yet."
+            ? "This booking hasn't been paid yet, so it can't be confirmed. You can release the dates, or wait — unpaid requests expire after 15 minutes."
+            : booking.status === "expired"
+              ? "This request expired without payment. The dates are already free."
             : `A ${booking.status.replace("_", " ")} booking can't be changed to ${status.replace("_", " ")}.`,
         code: "INVALID_TRANSITION",
       });
@@ -1128,7 +1169,9 @@ async function markBookingPaid({ booking, payment }) {
   // Atomic claim. Verify and webhook often arrive together; before, both
   // passed the "still pending?" check and the host got TWO ledger entries.
   const claimed = await Booking.findOneAndUpdate(
-    { _id: booking._id, status: "pending" },
+    // A late payment on an expired hold still counts — the clash check
+    // below refunds it if someone else took the nights meanwhile.
+    { _id: booking._id, status: { $in: ["pending", "expired"] } },
     {
       $set: {
         status: "paid",
@@ -1208,6 +1251,8 @@ async function markBookingPaid({ booking, payment }) {
     data: { bookingId: String(claimed._id) },
   }).catch(() => {});
 
+  notifyHostOfPaidBooking(claimed).catch((e) => console.error("[booking host notify]", e.message));
+
   notify({
     userId: claimed.vendor,
     type: "boost_approved",
@@ -1222,21 +1267,74 @@ async function markBookingPaid({ booking, payment }) {
   }).catch(() => {});
 }
 
-/** Cancels unpaid bookings whose hold lapsed over a day ago. Called by cron. */
+/**
+ * Unpaid bookings whose 15-minute hold has passed become "expired". Called
+ * every 5 minutes. Availability already ignores lapsed holds; this makes
+ * sure the host and guest see the request as finished, not "pending".
+ */
 export async function expireStaleBookings() {
-  const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
-  const stale = await Booking.find({
-    status: "pending",
-    $or: [{ holdUntil: { $lt: cutoff } }, { holdUntil: { $exists: false }, createdAt: { $lt: cutoff } }],
-  }).limit(500);
-  for (const b of stale) {
-    b.status = "cancelled";
-    b.cancelledAt = new Date();
-    b.cancelledBy = "system";
-    addEvent(b, "cancelled", { actor: "system", note: "Not paid in time — the dates were released." });
-    await b.save().catch((e) => console.error("[expireStaleBookings]", b._id, e.message));
+  const now = new Date();
+  const legacyCutoff = new Date(now.getTime() - HOLD_MS);
+  const r = await Booking.updateMany(
+    {
+      status: "pending",
+      $or: [
+        { holdUntil: { $lt: now } },
+        { holdUntil: null, createdAt: { $lt: legacyCutoff } },
+        { holdUntil: null, createdAt: { $lt: legacyCutoff } },
+      ],
+    },
+    {
+      $set: { status: "expired", cancelledAt: now, cancelledBy: "system" },
+      $push: {
+        timeline: {
+          status: "expired",
+          label: "Expired",
+          note: "Not paid in time — the dates were released.",
+          actor: "system",
+          at: now,
+        },
+      },
+    },
+  );
+  if (r.modifiedCount) console.log(`[cron] expired ${r.modifiedCount} unpaid booking(s)`);
+  return r.modifiedCount;
+}
+
+/**
+ * The host hears about a PAID booking everywhere: push, in-app, email and
+ * SMS. Wording tells them exactly what to do next.
+ */
+async function notifyHostOfPaidBooking(b) {
+  const host = await User.findById(b.vendor).select("email username storeName phone").lean();
+  if (!host) return;
+  const guest = await User.findById(b.guest).select("username").lean();
+  const amount = `${sym(b.currency)}${Number(b.vendorPayout ?? b.totalPrice ?? 0).toLocaleString()}`;
+  const when = `${fmtDate(b.checkIn)} – ${fmtDate(b.checkOut)}`;
+  const site = (process.env.FRONTEND_URL || "https://www.smilebabahub.com").replace(/\/+$/, "");
+
+  if (host.phone) {
+    sendSMS(
+      host.phone,
+      `SmileBaba: PAID booking for "${b.propertyName}", ${when}, ${b.guests ?? 1} guest(s). ` +
+        `Your payout: ${amount}. Accept it here: ${site}/vendor/bookings`,
+    ).catch((e) => console.error("[SMS booking paid]", e.message));
   }
-  if (stale.length) console.log(`[cron] expired ${stale.length} unpaid booking(s)`);
+  if (host.email) {
+    const { sendHostBookingEmail } = await import("../lib/emailService.js");
+    await sendHostBookingEmail({
+      email: host.email,
+      name: host.storeName || host.username,
+      property: b.propertyName,
+      dates: when,
+      nights: b.nights,
+      guests: b.guests ?? 1,
+      guestName: guest?.username ?? "Your guest",
+      payout: amount,
+      reference: String(b._id).slice(-6).toUpperCase(),
+      url: `${site}/vendor/bookings`,
+    }).catch((e) => console.error("[booking host email]", e.message));
+  }
 }
 
 async function releaseEscrow({ booking, actor }) {
