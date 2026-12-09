@@ -1,7 +1,6 @@
 // routes/orderRoute.js
 import express from "express";
 import authMiddleware from "../middleware/authMiddleWare.js";
-import { requireVendor } from "../middleware/requireVendo.js";
 import { withCountry } from "./paymentRoute.js"; // reuse country factory
 import {
   // list & detail
@@ -26,7 +25,7 @@ const router = express.Router();
 // ── List & detail ─────────────────────────────────────────────────────
 router.get("/my", authMiddleware, getMyOrders);
 router.get("/mine", authMiddleware, getMyOrders); // mobile alias
-router.get("/vendor", authMiddleware, requireVendor, getVendorOrders);
+router.get("/vendor", authMiddleware, getVendorOrders); // own orders only (filtered by vendor)
 
 // ── Create + pay ──────────────────────────────────────────────────────
 router.post("/", authMiddleware, createOrder);
@@ -40,7 +39,7 @@ router.post("/ng/webhook", withCountry("ng"), orderPaymentWebhook);
 router.post("/intl/webhook", withCountry("intl"), orderPaymentWebhook);
 
 // ── Lifecycle actions ─────────────────────────────────────────────────
-router.patch("/:id/status", authMiddleware, requireVendor, updateOrderStatus);
+router.patch("/:id/status", authMiddleware, updateOrderStatus); // order.vendor checked in controller
 router.post("/:id/confirm-delivery", authMiddleware, confirmDelivery);
 router.post("/:id/refund", authMiddleware, requestRefund);
 router.post("/:id/dispute", authMiddleware, reportDispute);

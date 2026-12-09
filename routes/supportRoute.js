@@ -14,6 +14,7 @@ const router = express.Router();
 router.post("/contact", submitContact);
 router.post("/deletion-request", requestAccountDeletion);
 router.get("/deletion-request/confirm", confirmAccountDeletion);
+router.post("/deletion-request/confirm", confirmAccountDeletion);
 
 export default router;
 

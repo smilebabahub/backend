@@ -4,6 +4,8 @@ import { normalizePhone } from "../lib/phone.js";
 import { logError } from "../lib/errorLog.js";
 import mongoose from "mongoose";
 import Ad, { coverOf } from "../models/adModel.js";
+import { STAY_CATS, COMMISSION_CATS, listingModel, NON_PLAN_LISTING_DAYS } from "../lib/listingRules.js";
+import { postingDenial } from "../middleware/requireVendo.js";
 import CallbackRequest from "../models/callbackRequestModel.js";
 import { notify } from "../lib/notify.js";
 import { sendAdminDirectEmail } from "../lib/emailService.js";
@@ -74,6 +76,23 @@ export function serializeAd(ad) {
     // SmileStays grid showed no pictures.
     coverImage: coverOf(obj.images),
   };
+}
+
+/**
+ * What buyers see. How long a listing has left is the seller's business —
+ * shoppers saw "Expires 9 Dec (3d left)" on product pages, which reads like
+ * a deadline and puts them off. The owner and admins still get it.
+ */
+export function publicAd(ad, viewer) {
+  const obj = serializeAd(ad);
+  const ownerId = String(obj.postedBy?._id ?? obj.postedBy ?? "");
+  if (viewer?.userId && (String(viewer.userId) === ownerId || viewer.role === "admin")) return obj;
+  const { expiresAt, isExpired, daysLeft, ...rest } = obj;
+  if (rest.subscription && typeof rest.subscription === "object") {
+    const { expiresAt: _e, startedAt: _s, listingDays: _l, ...sub } = rest.subscription;
+    rest.subscription = sub;
+  }
+  return rest;
 }
 
 // ── CREATE AD ──────────────────────────────────────────────────────────────
@@ -261,7 +280,7 @@ export function cleanImages(images) {
 // SmileStays categories. Posting a stay needs no vendor subscription and
 // doesn't count against a plan's listing limit (the 5% booking commission
 // is how SmileStays earns).
-export const STAY_CATS = new Set(["apartments", "properties", "hotels", "stays"]);
+export { STAY_CATS };
 const COUNTRY_CURRENCY = { Ghana: "GHS", Nigeria: "NGN" };
 const STAY_LISTING_DAYS = 365;
 
@@ -278,6 +297,12 @@ export const createAd = async (req, res) => {
   try {
     const userId = req.user.userId;
     const isStay = STAY_CATS.has(String(req.body?.category?.main ?? "").toLowerCase());
+    // Only Marketplace listings run on a subscription plan (limit + length).
+    // Stays and commission listings (shop, food…) stay up a year and don't
+    // count against plan slots — SmileBaba earns from each sale instead.
+    const model = listingModel(req.body?.category?.main);
+    const usesPlan = model === "marketplace";
+    const longListing = () => new Date(Date.now() + NON_PLAN_LISTING_DAYS * 86400_000);
 
     const user = await User.findById(userId).select("role subscription");
     if (!user) return res.status(404).json({ message: "User not found" });
@@ -289,12 +314,12 @@ export const createAd = async (req, res) => {
     // ── Plan limit check — count active listings ──────────────────────────
     // Stays are exempt, and don't use up a vendor's product slots either.
     const limit = getPlanLimit(planId);
-    if (!isStay && isFinite(limit)) {
+    if (usesPlan && isFinite(limit)) {
       const activeCount = await Ad.countDocuments({
         postedBy: userId,
         isActive: true,
         expiresAt: { $gt: new Date() },
-        "category.main": { $nin: [...STAY_CATS] },
+        "category.main": { $nin: [...STAY_CATS, ...COMMISSION_CATS] },
       });
       if (activeCount >= limit) {
         return res.status(403).json({
@@ -305,7 +330,7 @@ export const createAd = async (req, res) => {
           limit,
           current: activeCount,
           planId,
-          upgradeUrl: "/subscription",
+          upgradeUrl: "/subscribe",
         });
       }
     }
@@ -384,15 +409,15 @@ export const createAd = async (req, res) => {
           : [],
       subscription: {
         plan: planId,
-        package: isStay ? "SmileStays" : planName,
+        package: isStay ? "SmileStays" : usesPlan ? planName : "Commission",
         startedAt: new Date(),
-        expiresAt: isStay ? new Date(Date.now() + STAY_LISTING_DAYS * 86400_000) : expiresAt,
-        listingDays: isStay ? STAY_LISTING_DAYS : getPlanDurationDays(planId),
+        expiresAt: usesPlan ? expiresAt : longListing(),
+        listingDays: usesPlan ? getPlanDurationDays(planId) : NON_PLAN_LISTING_DAYS,
       },
       moderation: { status: "approved" },
       isActive: true,
       postedBy: userId,
-      expiresAt: isStay ? new Date(Date.now() + STAY_LISTING_DAYS * 86400_000) : expiresAt,
+      expiresAt: usesPlan ? expiresAt : longListing(),
     });
 
     res.status(201).json({
@@ -715,7 +740,7 @@ export const getAds = async (req, res) => {
     }
 
     const feedPayload = {
-      ads: ads.map(serializeAd),
+      ads: ads.map((a) => publicAd(a, req.user)),
       meta: {
         total,
         page: pageNo,
@@ -762,7 +787,7 @@ export const getAdById = async (req, res) => {
 
     Ad.findByIdAndUpdate(req.params.id, { $inc: { views: 1 } }).exec();
 
-    res.status(200).json({ ad: serializeAd(ad) });
+    res.status(200).json({ ad: publicAd(ad, req.user) });
   } catch (error) {
     logError("getAdById", error);
     res.status(500).json({ message: "Failed to fetch ad" });
@@ -785,7 +810,7 @@ export const getAdBySlug = async (req, res) => {
 
     Ad.findByIdAndUpdate(ad._id, { $inc: { views: 1 } }).exec();
 
-    res.status(200).json({ ad: serializeAd(ad) });
+    res.status(200).json({ ad: publicAd(ad, req.user) });
   } catch (error) {
     logError("getAdBySlug", error);
     res.status(500).json({ message: "Failed to fetch ad" });
@@ -804,6 +829,15 @@ export const updateAd = async (req, res) => {
       return res
         .status(403)
         .json({ message: "Not authorised to update this ad" });
+    }
+
+    // Moving a listing into Marketplace (e.g. from E-Commerce) needs the
+    // same subscription as posting it there — otherwise an edit would be a
+    // free way round it.
+    const newMain = req.body?.category?.main;
+    if (newMain && String(newMain).toLowerCase() !== String(ad.category?.main ?? "").toLowerCase() && req.user.role !== "admin") {
+      const denial = await postingDenial(req.user.userId, newMain);
+      if (denial) return res.status(denial.status).json(denial.body);
     }
 
     const allowed = [

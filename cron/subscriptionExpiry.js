@@ -2,10 +2,11 @@
 // Runs daily at 08:00 WAT (Africa/Accra = GMT+0, same as WAT for scheduling).
 // Tasks:
 //   1. Notify vendors 7d / 3d / 1d before their subscription expires
-//   2. Downgrade expired vendors to "guest" role
+//   2. Expired plans: Marketplace listings sink (the seller keeps their account)
 //   3. Write a daily platform stats snapshot to the Stats collection
 //      (enables trend charts in admin without live aggregations)
 
+import { STAY_CATS, COMMISSION_CATS } from "../lib/listingRules.js";
 import cron from "node-cron";
 import User from "../models/user.js";
 import Ad from "../models/adModel.js";
@@ -63,7 +64,7 @@ async function checkExpiringSubscriptions() {
     );
   }
 
-  // Downgrade expired vendors → guest
+  // Expired plans: Marketplace listings sink; the seller account stays
   const expiredUsers = await User.find({
     role: "vendor",
     "subscription.expiresAt": { $lt: now },
@@ -74,13 +75,20 @@ async function checkExpiringSubscriptions() {
   for (const user of expiredUsers) {
     const dedupeKey = `expired-${user._id}-${user.subscription.expiresAt.toDateString()}`;
 
-    await User.findByIdAndUpdate(user._id, { role: "guest" });
+    // The seller keeps their seller account. Shop/Food/SmileStays listings
+    // don't depend on a plan (they pay commission), so they're untouched.
+    // Before Phase 7 this set role "guest", which locked e-commerce sellers
+    // out of their own orders when the free plan ran out.
+    await User.updateOne({ _id: user._id }, { $set: { isSubscribed: false } });
 
-    // Reset planPriority on all of this vendor's active ads to 0 (bottom of feed)
-    // so they sort last. We do NOT set isActive:false — expired ads stay visible
-    // at the bottom of the feed as a passive renewal nudge.
+    // Marketplace listings drop to the bottom of the feed (still visible,
+    // as a renewal nudge). Posting new ones asks them to renew.
     await Ad.updateMany(
-      { postedBy: user._id, isActive: true },
+      {
+        postedBy: user._id,
+        isActive: true,
+        "category.main": { $nin: [...STAY_CATS, ...COMMISSION_CATS] },
+      },
       {
         $set: { "subscription.planPriority": 0, "subscription.plan": "Basic" },
       },
@@ -93,8 +101,8 @@ async function checkExpiringSubscriptions() {
         type: "subscription_expired",
         title: "Subscription expired",
         message:
-          "Your subscription has expired. Your listings are now showing at lower priority. Renew to get top placement back.",
-        actionUrl: "/subscription?renew=1",
+          "Your subscription has expired. Your Marketplace listings now show lower down, and you'll need to renew to post new ones. Shop, Food and SmileStays listings aren't affected.",
+        actionUrl: "/subscribe?renew=1",
         actionLabel: "Renew subscription",
         dedupeKey,
       },
@@ -102,7 +110,7 @@ async function checkExpiringSubscriptions() {
     );
   }
   console.log(
-    `[cron] ${expiredUsers.length} expired vendors downgraded, planPriority reset to 0`,
+    `[cron] ${expiredUsers.length} expired plans processed (Marketplace listings sink)`,
   );
 }
 

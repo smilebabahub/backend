@@ -24,8 +24,9 @@ import User from "../models/user.js";
 import Ad from "../models/adModel.js";
 import { notify } from "../lib/notify.js";
 import { PLAN_NAMES, getPlanDurationDays } from "../config/pricing.js";
+import { RATES } from "../lib/listingRules.js";
 
-const COMMISSION_RATE = 0.05;
+const COMMISSION_RATE = RATES?.commission ?? 0.05;
 
 const clean = (v, max = 500) =>
   typeof v === "string" ? v.trim().slice(0, max) : undefined;
@@ -188,6 +189,12 @@ export const getMyOnboarding = async (req, res) => {
       missing,
       canComplete: missing.length === 0,
       commissionRate: COMMISSION_RATE,
+      // What each kind of listing costs (lib/listingRules.js)
+      pricing: {
+        commission: RATES.commission,
+        stays: RATES.stays,
+        marketplace: "subscription",
+      },
       needsOnboarding:
         record.status !== "complete" && record.chosenType !== "guest",
     });
@@ -457,37 +464,10 @@ export const completeOnboarding = async (req, res) => {
       patch.storeSlug = await makeStoreSlug(user.storeName, req.user.userId);
     }
 
-    // Only write a plan if they don't already have a live one. Someone
-    // who paid for SuperSmile and then walked through onboarding must not
-    // be quietly demoted to Basic.
-    const existingPlan = user.subscription?.plan;
-    const planStillLive =
-      existingPlan &&
-      existingPlan !== "Basic" &&
-      user.subscription?.expiresAt &&
-      new Date(user.subscription.expiresAt) > new Date();
-
-    if (!planStillLive) {
-      const now = new Date();
-      const days = getPlanDurationDays("Basic");
-
-      patch.subscription = {
-        plan: "Basic",
-        billingCycle: "monthly",
-        price: 0,
-        currency: user.country === "Nigeria" ? "NGN" : "GHS",
-        startedAt: now,
-        // Matches what activateSubscription writes for a free activation
-        expiresAt: new Date(now.getTime() + days * 86_400_000),
-        referredBy: user.subscription?.referredBy ?? null,
-        status: "active",
-      };
-
-      // isSubscribed means "on a paid plan" everywhere else in the
-      // codebase — vendorTier=high, the VERIFIED badge, contact gating.
-      // A free vendor is not that, so it stays false.
-      patch.isSubscribed = false;
-    }
+    // No plan is handed out here any more. Shop, Food, Pharmacy and
+    // Delivery sellers don't need one (5% per sale); Marketplace sellers
+    // pick a plan on /subscribe the first time they post there. The old
+    // free 3-day "Basic" made new sellers' products expire after 3 days.
 
     await User.updateOne({ _id: req.user.userId }, { $set: patch });
 

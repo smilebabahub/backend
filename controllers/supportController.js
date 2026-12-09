@@ -206,8 +206,10 @@ export const requestAccountDeletion = async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════
 export const confirmAccountDeletion = async (req, res) => {
   try {
-    const { token, id } = req.query;
-    if (!token || !id) {
+    // POST { token, id } from the website button (GET kept for old emails)
+    const token = req.body?.token ?? req.query.token;
+    const id = req.body?.id ?? req.query.id;
+    if (!token || !id || !/^[a-f0-9]{24}$/i.test(String(id))) {
       return res.status(400).json({ message: "This link isn't valid." });
     }
 

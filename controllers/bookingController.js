@@ -20,7 +20,7 @@
 //     ₵2,000/night place for ₵1.
 //   · Dates are checked against existing bookings, so two guests can't
 //     hold the same nights.
-//   · The 5% commission is taken, and payment runs through escrow like
+//   · The 10% commission is taken, and payment runs through escrow like
 //     orders do: the host is paid after the guest confirms check-in.
 //
 // Every route, field name and response shape the site already uses is
@@ -64,7 +64,9 @@ import { notify } from "../lib/notify.js";
 // rows created before the rename.
 const STAY_CATEGORIES = new Set(["apartments", "properties", "hotels", "stays"]);
 
-const COMMISSION_RATE = 0.05;
+// SmileStays earns 10% of each paid booking (lib/listingRules.js)
+import { RATES } from "../lib/listingRules.js";
+const COMMISSION_RATE = RATES.stays;
 const money = (n) => Math.round(Number(n || 0) * 100) / 100;
 const sym = (c) => (c === "NGN" ? "₦" : "₵");
 

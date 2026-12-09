@@ -6,7 +6,7 @@ import {
   boostPaymentWebhook,
   getBoostPricing,
 } from "../controllers/adBoostPaymentController.js";
-import { requireVendor } from "../middleware/requireVendo.js";
+import { requireAccessForAd } from "../middleware/requireVendo.js";
 import { withCountry } from "./paymentRoute.js"; // reuse existing country middleware
 import authMiddleware from "../middleware/authMiddleWare.js";
 
@@ -25,7 +25,7 @@ router.post(
   "/gh/initialize",
   withCountry("GH"),
   authMiddleware,
-  requireVendor,
+  requireAccessForAd,
   initializeBoostPayment,
 );
 router.get("/gh/verify", withCountry("GH"), authMiddleware, verifyBoostPayment);
@@ -36,7 +36,7 @@ router.post(
   "/ng/initialize",
   withCountry("NG"),
   authMiddleware,
-  requireVendor,
+  requireAccessForAd,
   initializeBoostPayment,
 );
 router.get("/ng/verify", withCountry("NG"), authMiddleware, verifyBoostPayment);
@@ -47,7 +47,7 @@ router.post(
   "/intl/initialize",
   withCountry("INTL"),
   authMiddleware,
-  requireVendor,
+  requireAccessForAd,
   initializeBoostPayment,
 );
 router.get(

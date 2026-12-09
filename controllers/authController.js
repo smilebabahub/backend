@@ -13,10 +13,6 @@ import {
 import { validateEmail } from "../lib/validateEmail.js";
 import { blacklistToken } from "../lib/redis.js";
 import {
-  generateAccessToken,
-  generateRefreshToken,
-} from "../utils/generateTokens.js";
-import {
   verifyRefreshToken,
   verifyAccessToken,
   revokeToken,
@@ -25,6 +21,10 @@ import {
   isAppClient,
   retireRefreshToken,
   signTwoFactorChallenge,
+  signAccessToken,
+  signRefreshToken,
+  refreshCookieMs,
+  sessionPolicy,
 } from "../lib/authToken.js";
 import axios from "axios";
 import { cancelDeletionOnLogin } from "./supportController.js";
@@ -360,13 +360,17 @@ const cookieOptions = () => {
 // app has no cookie jar it can rely on, which is why app sessions used to
 // die after a day (refresh read the cookie only, and login never returned
 // a refresh token in the body).
-export function issueSession(req, res, user) {
-  const accessToken = generateAccessToken(user);
-  const refreshToken = generateRefreshToken(user);
+// A session = one sign-in. `ast` (session start) is carried through every
+// refresh, so the session ends after SESSION_MAX_DAYS however active it is,
+// and after SESSION_IDLE_DAYS without use (see lib/authToken.js).
+export function issueSession(req, res, user, { ast = Date.now() } = {}) {
+  const accessToken = signAccessToken(user);
+  const refreshToken = signRefreshToken(user, { ast });
   const opts = cookieOptions();
-  res.cookie("accessToken", accessToken, { ...opts, maxAge: 24 * 60 * 60 * 1000 });
-  res.cookie("refreshToken", refreshToken, { ...opts, maxAge: 30 * 24 * 60 * 60 * 1000 });
-  return isAppClient(req) ? { accessToken, refreshToken } : { accessToken };
+  res.cookie("accessToken", accessToken, { ...opts, maxAge: 60 * 60 * 1000 });
+  res.cookie("refreshToken", refreshToken, { ...opts, maxAge: refreshCookieMs(user, ast) });
+  // The app always needs the refresh token in the body (it has no cookies)
+  return isAppClient(req) || req.body?.refreshToken ? { accessToken, refreshToken } : { accessToken };
 }
 
 // ── REGISTER ───────────────────────────────────────────────────────────────
@@ -702,21 +706,24 @@ export const refresh = async (req, res) => {
       return res.status(401).json({ message: "User no longer exists" });
     }
 
-    // Rotate: the old refresh token is revoked and a new pair issued, so a
-    // stolen refresh token is only good until the real owner next refreshes.
-    await retireRefreshToken(decoded);
-    const tokens = issueSession(req, res, user);
-    if (fromBody && !tokens.refreshToken) {
-      // Body-based caller without the X-Client header — still return the
-      // new refresh token, or it would be logged out on the next refresh.
-      const opts = cookieOptions();
-      tokens.refreshToken = generateRefreshToken(user);
-      res.cookie("refreshToken", tokens.refreshToken, { ...opts, maxAge: 30 * 24 * 60 * 60 * 1000 });
+    // Hard limit: a session can't be kept alive forever by refreshing
+    if (Date.now() - Number(decoded.ast) > sessionPolicy(user.role).maxMs) {
+      return res.status(401).json({ message: "Your session has ended. Please sign in again.", code: "SESSION_EXPIRED" });
     }
 
+    // Rotate: the old refresh token is revoked and a new pair issued, so a
+    // stolen refresh token is only good until the real owner next refreshes.
+    // The session start (ast) carries over — refreshing never extends it.
+    await retireRefreshToken(decoded);
+    const tokens = issueSession(req, res, user, { ast: Number(decoded.ast) });
+
     return res.status(200).json({ ...tokens, message: "Token refreshed" });
-  } catch {
-    return res.status(401).json({ message: "Invalid refresh token" });
+  } catch (err) {
+    return res.status(401).json({
+      message: "Your session has ended. Please sign in again.",
+      code: "SESSION_EXPIRED",
+      ...(process.env.NODE_ENV !== "production" ? { reason: err?.message } : {}),
+    });
   }
 };
 

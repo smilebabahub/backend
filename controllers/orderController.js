@@ -51,12 +51,15 @@ import {
   createRefund,
 } from "../lib/paymentGateway.js";
 import { notify } from "../lib/notify.js";
+import { commissionRateFor } from "../lib/listingRules.js";
 import {
   addTimelineEntry,
   buildJourney,
   statusSummary,
 } from "../lib/orderTimeline.js";
 
+// Rates by category live in lib/listingRules.js (shop/food 5%, Marketplace
+// 0% — those sellers pay a subscription instead). Kept as the default.
 const COMMISSION_RATE = 0.05;
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -551,8 +554,16 @@ export const createOrder = async (req, res) => {
       }));
 
       const rawSubtotal = lines.reduce((s, l) => s + l.price * l.qty, 0);
-      const { subtotal, commissionAmount, vendorPayout } =
-        computeMoney(rawSubtotal);
+      // Commission per line, by that listing's category — a cart can mix a
+      // shop item (5%) and a Marketplace item (0%, subscription) from one seller
+      const rawCommission = lines.reduce(
+        (s, l) => s + l.price * l.qty * commissionRateFor(l.ad.category?.main),
+        0,
+      );
+      const subtotal = Math.round(rawSubtotal * 100) / 100;
+      const commissionAmount = Math.round(rawCommission * 100) / 100;
+      const vendorPayout = Math.round((subtotal - commissionAmount) * 100) / 100;
+      const effectiveRate = subtotal > 0 ? Math.round((commissionAmount / subtotal) * 10000) / 10000 : 0;
 
       const catMain = lines[0].ad.category?.main;
       const { paymentModel, escrowReleaseTrigger, refundPolicy } =
@@ -570,7 +581,7 @@ export const createOrder = async (req, res) => {
         deliveryAddress: addressStr,
         notes: notes ?? "",
 
-        commissionRate: COMMISSION_RATE,
+        commissionRate: effectiveRate,
         commissionAmount,
         vendorPayout,
 
@@ -717,7 +728,7 @@ export const initOrderPayment = async (req, res) => {
         payload.subaccounts = [
           {
             id: vendor.flwSubaccountId,
-            transaction_split_ratio: Math.round((1 - COMMISSION_RATE) * 100),
+            transaction_split_ratio: Math.round((1 - (payable[0].commissionRate ?? COMMISSION_RATE)) * 100),
           },
         ];
       }
