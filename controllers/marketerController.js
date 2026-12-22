@@ -70,6 +70,7 @@ export const registerMarketer = async (req, res) => {
     });
 
     // Warm the Redis cache immediately so first referral lookup is instant
+    
     await cacheReferralCode(marketer.referralCode, marketer._id);
 
     res.status(201).json({
