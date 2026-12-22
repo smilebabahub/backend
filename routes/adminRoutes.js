@@ -1,6 +1,6 @@
 // routes/adminRoutes.js
 import express from "express";
-import { ipDiagnostics } from "../lib/resolveIp.js";
+import { ipDiagnostics } from "../lib/resolveIP.js";
 import {
   adminList as globalAdminList,
   adminUpdate as globalAdminUpdate,

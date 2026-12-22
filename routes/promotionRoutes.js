@@ -17,7 +17,7 @@ import {
 import { sendPromotionSubmittedEmail } from "../services/email.js";
 import { readAccessToken, verifyAccessToken } from "../lib/authToken.js";
 import { fetchMidRate } from "../lib/fxRates.js";
-import { resolveClientIP } from "../lib/resolveIp.js";
+import { resolveClientIP } from "../lib/resolveIP.js";
 import {
   initializeGatewayPayment,
   verifyGatewayPayment,

@@ -19,7 +19,7 @@ import fs from "fs";
 import connectDB from "./config/db.js";
 import { verifyMailer } from "./lib/mailer.js";
 import { stripMongoOperators } from "./lib/sanitize.js";
-import { resolveClientIP, ipDiagnostics } from "./lib/resolveIp.js";
+import { resolveClientIP, ipDiagnostics } from "./lib/resolveIP.js";
 import { flutterwaveWebhook } from "./routes/flutterwaveWebhook.js";
 import authRoute from "./routes/authRoute.js";
 import adRoute from "./routes/adRoute.js";

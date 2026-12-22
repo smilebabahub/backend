@@ -1,7 +1,7 @@
 // controllers/analyticsController.js
 // Handles page view tracking from the frontend and live stats for admin.
 
-import { resolveClientIP } from "../lib/resolveIp.js";
+import { resolveClientIP } from "../lib/resolveIP.js";
 import { safeRedis } from "../lib/redis.js";
 import Analytics from "../models/analytics.js";
 import { onlineUsers } from "../lib/socketHandler.js";

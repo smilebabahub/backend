@@ -1,4 +1,4 @@
-import { resolveClientIP } from "../lib/resolveIp.js";
+import { resolveClientIP } from "../lib/resolveIP.js";
 import HandoffCode from "../models/handoffCode.js";
 import { countryCodeForIp } from "../lib/geoCountry.js";
 import { isBanned } from "../models/bannedIdentityModel.js";

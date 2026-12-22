@@ -2,7 +2,7 @@
 import express from "express";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import authMiddleware from "../middleware/authMiddleWare.js";
-import { resolveClientIP } from "../lib/resolveIp.js";
+import { resolveClientIP } from "../lib/resolveIP.js";
 import { quote, createOrder, verifyOrder, myOrders, getOrder } from "../controllers/globalOrderController.js";
 
 const router = express.Router();

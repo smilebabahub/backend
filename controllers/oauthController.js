@@ -15,7 +15,7 @@ import { sendRegistrationEmails } from "../lib/emailService.js";
 import { logError } from "../lib/errorLog.js";
 import { serializeUser, issueSession } from "./authController.js";
 import { afterSignIn } from "../lib/accountSecurity.js";
-import { resolveClientIP } from "../lib/resolveIp.js";
+import { resolveClientIP } from "../lib/resolveIP.js";
 import { countryCodeForIp } from "../lib/geoCountry.js";
 import { signTwoFactorChallenge } from "../lib/authToken.js";
 

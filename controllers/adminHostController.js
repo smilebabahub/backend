@@ -20,7 +20,7 @@
 //     Plan listing limits don't apply to admin-created stays.
 //   · Every action is written to the admin audit log.
 
-import { resolveClientIP } from "../lib/resolveIp.js";
+import { resolveClientIP } from "../lib/resolveIP.js";
 import crypto from "crypto";
 import bcrypt from "bcryptjs";
 import mongoose from "mongoose";

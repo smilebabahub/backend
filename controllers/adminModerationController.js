@@ -21,7 +21,7 @@
 // Guard rails: you can't act on yourself or on another admin (demote them
 // first), and remove requires typing the account's email to confirm.
 
-import { resolveClientIP } from "../lib/resolveIp.js";
+import { resolveClientIP } from "../lib/resolveIP.js";
 import mongoose from "mongoose";
 import User from "../models/user.js";
 import Ad from "../models/adModel.js";

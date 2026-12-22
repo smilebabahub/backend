@@ -1,5 +1,5 @@
 // routes/authRoutes.js
-import { resolveClientIP } from "../lib/resolveIp.js";
+import { resolveClientIP } from "../lib/resolveIP.js";
 import express from "express";
 import crypto from "crypto";
 import rateLimit from "express-rate-limit";

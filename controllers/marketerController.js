@@ -11,7 +11,7 @@ import User from "../models/user.js";
 import Purchase from "../models/purchaseModel.js";
 import ReferralVisit from "../models/referralVisitModel.js";
 import { normalizePhone } from "../lib/phone.js";
-import { resolveClientIP } from "../lib/resolveIp.js";
+import { resolveClientIP } from "../lib/resolveIP.js";
 import { fetchMidRate } from "../lib/fxRates.js";
 import {
   findActiveMarketer,
@@ -70,7 +70,7 @@ export const registerMarketer = async (req, res) => {
     });
 
     // Warm the Redis cache immediately so first referral lookup is instant
-    
+
     await cacheReferralCode(marketer.referralCode, marketer._id);
 
     res.status(201).json({
