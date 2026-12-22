@@ -1,3 +1,6 @@
+import { resolveClientIP } from "../lib/resolveIp.js";
+import HandoffCode from "../models/handoffCode.js";
+import { countryCodeForIp } from "../lib/geoCountry.js";
 import { isBanned } from "../models/bannedIdentityModel.js";
 import { attachReferral } from "../lib/referral.js";
 import { normalizePhone } from "../lib/phone.js";
@@ -46,21 +49,6 @@ import {
 // Using it eliminates the Geoapify dependency for country detection entirely.
 // Geoapify is still used for city/location details at registration/login.
 
-function resolveClientIP(req) {
-  const cf = req.headers["cf-connecting-ip"];
-  if (cf && isPublicIP(cf)) return cf.trim();
-
-  const xri = req.headers["x-real-ip"];
-  if (xri && isPublicIP(xri)) return xri.trim();
-
-  const xff = req.headers["x-forwarded-for"];
-  if (xff) {
-    const first = xff.split(",")[0]?.trim();
-    if (first && isPublicIP(first)) return first;
-  }
-
-  return req.socket?.remoteAddress ?? "";
-}
 
 // Resolve country directly from Cloudflare's cf-ipcountry header.
 // Returns { country, currency, symbol } — no external API call, instant.
@@ -318,14 +306,9 @@ async function resolveCountryForUser(req, user) {
       ip.startsWith("192.168.") ||
       ip.startsWith("10.");
     if (!isPrivate) {
-      const geoRes = await axios.get(
-        `http://ip-api.com/json/${ip}?fields=status,countryCode`,
-        { timeout: 2500 },
-      );
-      if (geoRes.data.status === "success") {
-        if (geoRes.data.countryCode === "NG") return "Nigeria";
-        if (geoRes.data.countryCode === "GH") return "Ghana";
-      }
+      const code = await countryCodeForIp(ip);
+      if (code === "NG") return "Nigeria";
+      if (code === "GH") return "Ghana";
     }
   } catch {
     /* fall through */
@@ -607,6 +590,74 @@ export const login = async (req, res) => {
   }
 };
 
+// ═══════════════════════════════════════════════════════════════════════
+// App → website sign-in hand-off
+//
+// The app opens some flows on the website (Send Money). The browser has no
+// session, so people were asked to sign in again — or got stuck. Now:
+//   1. App (signed in) → POST /auth/handoff { next } → { url }
+//   2. App opens url: https://www.smilebabahub.com/auth/handoff?next=…#c=CODE
+//      (the code is in the #fragment: browsers never send it to any server,
+//      so it can't end up in logs or Referer headers)
+//   3. Website → POST /auth/handoff/redeem { code } → a normal web session
+// The code works ONCE, for 60 seconds, only while the account's sessions
+// are still valid (a "sign out everywhere" kills unused codes too).
+// ═══════════════════════════════════════════════════════════════════════
+const HANDOFF_TTL_MS = 60_000;
+const safeNext = (n) => {
+  const v = String(n ?? "/");
+  // Same-site paths only — never an open redirect
+  return /^\/(?!\/)[\w\-./?=&%#]*$/.test(v) && !v.startsWith("/auth/handoff") ? v.slice(0, 300) : "/";
+};
+
+export const createHandoff = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.userId).select("tokenVersion isActive").lean();
+    if (!user || user.isActive === false) return res.status(401).json({ message: "Not authenticated" });
+    const code = crypto.randomBytes(32).toString("base64url");
+    const next = safeNext(req.body?.next);
+    await HandoffCode.create({
+      hash: crypto.createHash("sha256").update(code).digest("hex"),
+      user: user._id,
+      tv: user.tokenVersion ?? 0,
+      next,
+      expiresAt: new Date(Date.now() + HANDOFF_TTL_MS),
+    });
+    res.set("Cache-Control", "no-store");
+    res.json({
+      url: `${SITE}/auth/handoff?next=${encodeURIComponent(next)}#c=${code}`,
+      expiresIn: HANDOFF_TTL_MS / 1000,
+    });
+  } catch (err) {
+    console.error("[handoff/create]", err);
+    res.status(500).json({ message: "Couldn't open the website signed in. Please sign in there." });
+  }
+};
+
+export const redeemHandoff = async (req, res) => {
+  const FAIL = { message: "This sign-in link has expired. Please sign in.", code: "HANDOFF_INVALID" };
+  try {
+    const code = String(req.body?.code ?? "");
+    if (code.length < 30 || code.length > 100) return res.status(400).json(FAIL);
+    // Atomic delete = single use, even if two tabs race
+    const row = await HandoffCode.findOneAndDelete({
+      hash: crypto.createHash("sha256").update(code).digest("hex"),
+      expiresAt: { $gt: new Date() },
+    }).lean();
+    if (!row) return res.status(400).json(FAIL);
+    const user = await User.findById(row.user);
+    if (!user || user.isActive === false || (user.tokenVersion ?? 0) !== row.tv) return res.status(400).json(FAIL);
+
+    const tokens = issueSession(req, res, user);
+    const liveCountry = await resolveCountryForUser(req, user).catch(() => undefined);
+    res.json({ ...tokens, user: serializeUser(user, liveCountry), next: row.next });
+    afterSignIn(user, req, liveCountry ?? "");
+  } catch (err) {
+    console.error("[handoff/redeem]", err);
+    res.status(500).json(FAIL);
+  }
+};
+
 // ── GET /auth/security — recent devices for the account security screen ──
 export const getSecurity = async (req, res) => {
   try {
@@ -795,9 +846,15 @@ export const forgotPassword = async (req, res) => {
       .update(resetToken)
       .digest("hex");
  
-    user.passwordResetToken = hashedToken;
-    user.passwordResetExpires = Date.now() + RESET_WINDOW_MS;
-    await user.save();
+    // Keep up to 3 live links: asking again must not kill the link in the
+    // first email (people often request twice when email is slow).
+    const now = Date.now();
+    const current = await User.findById(user._id).select("+passwordResets").lean();
+    const live = (current?.passwordResets ?? []).filter((r) => r?.expires > now).slice(-2);
+    await User.updateOne(
+      { _id: user._id },
+      { $set: { passwordResets: [...live, { hash: hashedToken, expires: now + RESET_WINDOW_MS }] } },
+    );
  
     // Query param, because that's what the page reads
     const resetUrl = `${SITE}/auth/reset-password?token=${resetToken}`;
@@ -856,10 +913,14 @@ export const resetPassword = async (req, res) => {
       .update(String(token))
       .digest("hex");
  
+    const now = Date.now();
     const user = await User.findOne({
-      passwordResetToken: hashedToken,
-      passwordResetExpires: { $gt: Date.now() },
-    });
+      $or: [
+        { passwordResets: { $elemMatch: { hash: hashedToken, expires: { $gt: now } } } },
+        // Host invites and "secure my account" use the single long-lived slot
+        { passwordResetToken: hashedToken, passwordResetExpires: { $gt: now } },
+      ],
+    }).select("+password +passwordResets +passwordResetToken");
  
     if (!user) {
       return res.status(400).json({
@@ -879,8 +940,10 @@ export const resetPassword = async (req, res) => {
     }
  
     user.password = await bcrypt.hash(String(password), 10);
-    user.passwordResetToken = undefined;
-    user.passwordResetExpires = undefined;
+    // Used: every outstanding reset link for this account stops working
+    user.set("passwordResetToken", undefined);
+    user.set("passwordResetExpires", undefined);
+    user.set("passwordResets", []);
  
     // Every token issued before this moment stops working, on every device.
     // (The old `user.refreshTokens = []` wrote a field that wasn't in the

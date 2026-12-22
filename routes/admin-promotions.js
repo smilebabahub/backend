@@ -16,6 +16,7 @@
 
 import { escapeRegex } from "../lib/sanitize.js";
 import express from "express";
+import { notify } from "../lib/notify.js";
 import Promotion from "../models/promotion.js";
 import { authenticate } from "../middleware/authMiddleWare.js";
 import { requireAdmin } from "../middleware/requireAdmin.js";
@@ -146,7 +147,7 @@ router.post("/", async (req, res) => {
       videoDuration,
       tier,
       amount,
-      currency = "GHS",
+      currency = "USD",
       country = "Ghana",
       days,
       channels,
@@ -213,6 +214,7 @@ router.post("/", async (req, res) => {
       tier,
       amount: amountResolved,
       currency,
+      priceUsd: currency === "USD" ? amountResolved : undefined,
       country,
       days: daysResolved,
       channels: channelsResolved,
@@ -463,6 +465,37 @@ router.patch("/:id", async (req, res) => {
             e.message,
           );
         }
+      }
+    }
+
+    // In-app + push too — email alone was easy to miss, so approved
+    // campaigns sat unpaid. Each step tells the advertiser what to do next.
+    if (emailToSend && updated?.userId) {
+      const id = String(updated._id);
+      const msg = {
+        approved: {
+          title: "Your promotion is approved 🎉",
+          message: `"${updated.title}" passed review. Pay to book your slot — it goes live once paid.`,
+          actionUrl: `/promote/pay/${id}`,
+          actionLabel: "Pay now",
+        },
+        live: {
+          title: "Your promotion is live",
+          message: `"${updated.title}" is now running on SmileBaba TV, radio and social.`,
+          actionUrl: `/promote/status/${id}`,
+          actionLabel: "See results",
+        },
+        rejected: {
+          title: "Your promotion needs changes",
+          message: emailToSend.reason
+            ? `"${updated.title}": ${String(emailToSend.reason).slice(0, 140)}`
+            : `"${updated.title}" wasn't approved. Open it to see why.`,
+          actionUrl: `/promote/status/${id}`,
+          actionLabel: "See details",
+        },
+      }[emailToSend.kind];
+      if (msg) {
+        notify({ userId: updated.userId, type: "promotion", dedupeKey: `promo:${id}:${emailToSend.kind}`, ...msg }).catch(() => {});
       }
     }
 

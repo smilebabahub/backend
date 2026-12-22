@@ -1,5 +1,12 @@
 // routes/adminRoutes.js
 import express from "express";
+import { ipDiagnostics } from "../lib/resolveIp.js";
+import {
+  adminList as globalAdminList,
+  adminUpdate as globalAdminUpdate,
+  adminGetSettings as globalAdminGetSettings,
+  adminSaveSettings as globalAdminSaveSettings,
+} from "../controllers/globalOrderController.js";
 import { authenticate } from "../middleware/authMiddleWare.js";
 import { requireAdmin } from "../middleware/requireAdmin.js";
 import {
@@ -65,6 +72,15 @@ import {
 
 const router = express.Router();
 router.use(authenticate, requireAdmin);
+
+// IP check — confirm rate limits see real visitor IPs (lib/resolveIp.js)
+router.get("/ip-check", (req, res) => res.json(ipDiagnostics(req)));
+
+// SmileBaba Global — orders to place on AliExpress, and pricing settings
+router.get("/global/orders", globalAdminList);
+router.patch("/global/orders/:id", globalAdminUpdate);
+router.get("/global/settings", globalAdminGetSettings);
+router.patch("/global/settings", globalAdminSaveSettings);
 
 router.get("/overview", getOverview);
 router.get("/stats/trend", getStatsTrend);

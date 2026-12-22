@@ -15,6 +15,8 @@ import { sendRegistrationEmails } from "../lib/emailService.js";
 import { logError } from "../lib/errorLog.js";
 import { serializeUser, issueSession } from "./authController.js";
 import { afterSignIn } from "../lib/accountSecurity.js";
+import { resolveClientIP } from "../lib/resolveIp.js";
+import { countryCodeForIp } from "../lib/geoCountry.js";
 import { signTwoFactorChallenge } from "../lib/authToken.js";
 
 const googleClient = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
@@ -30,21 +32,8 @@ async function resolveCountryForUser(req) {
     if (cf && cf !== "XX") {
       return cf.toLowerCase().includes("ng") ? "Nigeria" : "Ghana";
     }
-    const ip = (
-      req.headers["x-forwarded-for"] ??
-      req.socket?.remoteAddress ??
-      ""
-    )
-      .split(",")[0]
-      .trim();
-    if (ip && ip !== "::1" && !ip.startsWith("127.")) {
-      const geo = await axios.get(
-        `http://ip-api.com/json/${ip}?fields=countryCode`,
-        { timeout: 2000 },
-      );
-      const code = geo.data?.countryCode ?? "";
-      if (code === "NG") return "Nigeria";
-    }
+    const code = await countryCodeForIp(resolveClientIP(req));
+    if (code === "NG") return "Nigeria";
   } catch {}
   return "Ghana";
 }

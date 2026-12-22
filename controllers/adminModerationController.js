@@ -21,6 +21,7 @@
 // Guard rails: you can't act on yourself or on another admin (demote them
 // first), and remove requires typing the account's email to confirm.
 
+import { resolveClientIP } from "../lib/resolveIp.js";
 import mongoose from "mongoose";
 import User from "../models/user.js";
 import Ad from "../models/adModel.js";
@@ -36,7 +37,7 @@ const isObjectId = (v) => mongoose.isValidObjectId(v) && /^[a-f0-9]{24}$/i.test(
 const clean = (v, max = 500) =>
   typeof v === "string" ? v.replace(/[<>]/g, "").trim().slice(0, max) : "";
 const clientIp = (req) =>
-  String(req.headers["cf-connecting-ip"] ?? req.ip ?? "").slice(0, 64);
+  String(resolveClientIP(req) ?? "").slice(0, 64);
 
 const SUPPORT = process.env.SUPPORT_EMAIL || "support@smilebabahub.com";
 

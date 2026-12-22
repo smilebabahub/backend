@@ -8,6 +8,9 @@ import {
   deleteConversation,
   getUnreadCount,
   markRoomRead,
+  blockUserHandler,
+  unblockUserHandler,
+  listBlocked,
 } from "../controllers/chatController.js";
 import { deliverChatMessage } from "../lib/socketHandler.js";
 
@@ -52,5 +55,10 @@ router.post("/read/:room", markRoomRead);
 
 // DELETE /chat/conversation/:room — soft-delete all messages in a room for self
 router.delete("/conversation/:room", deleteConversation);
+
+// Blocking — required by App Store 1.2 and Google Play's UGC policy
+router.get("/blocked", listBlocked);
+router.post("/block/:userId", blockUserHandler);
+router.delete("/block/:userId", unblockUserHandler);
 
 export default router;

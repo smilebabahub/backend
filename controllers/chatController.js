@@ -5,6 +5,7 @@
 import Message from "../models/chatModel.js";
 import User from "../models/user.js";
 import mongoose from "mongoose";
+import { blockedByMe, isBlockedEitherWay, blockUser, unblockUser } from "../lib/blocks.js";
 
 // ── Deterministic room name for two users ─────────────────────────────────────
 // Always produces the same string regardless of which user calls first.
@@ -79,6 +80,13 @@ export const getOrCreateRoom = async (req, res) => {
       isVendor: other.role === "vendor",
       unavailable: Boolean(other.isSuspended || other.isDeleted),
     };
+    // blockedByMe → show "Unblock"; blocked (either way) → no composer
+    const [mine, eitherWay] = await Promise.all([
+      blockedByMe(myId),
+      isBlockedEitherWay(myId, otherId),
+    ]);
+    otherUser.blockedByMe = mine.includes(otherId);
+    otherUser.blocked = eitherWay;
 
     const room = buildRoomId(myId, otherId);
 
@@ -176,7 +184,13 @@ export const getConversations = async (req, res) => {
       };
     });
 
-    res.status(200).json({ conversations: shaped });
+    // Hide conversations with people I've blocked
+    const blocked = new Set(await blockedByMe(myId));
+    res.status(200).json({
+      conversations: blocked.size
+        ? shaped.filter((c) => !c.otherUser || !blocked.has(String(c.otherUser._id)))
+        : shaped,
+    });
   } catch (error) {
     console.error("getConversations error:", error);
     res.status(500).json({ message: "Failed to load conversations" });
@@ -302,5 +316,49 @@ export const getUnreadCount = async (req, res) => {
     res.status(200).json({ unread: count });
   } catch (error) {
     res.status(500).json({ message: "Failed to get unread count" });
+  }
+};
+
+// ── Blocking (App Store 1.2 / Play UGC policy) ────────────────────────────────
+// POST   /chat/block/:userId   block
+// DELETE /chat/block/:userId   unblock
+// GET    /chat/blocked         who I've blocked
+export const blockUserHandler = async (req, res) => {
+  try {
+    const ok = await blockUser(req.user.userId, req.params.userId);
+    if (!ok) return res.status(400).json({ message: "Couldn't block this account." });
+    res.json({ blocked: true });
+  } catch (e) {
+    console.error("block error:", e);
+    res.status(500).json({ message: "Couldn't block this account." });
+  }
+};
+
+export const unblockUserHandler = async (req, res) => {
+  try {
+    await unblockUser(req.user.userId, req.params.userId);
+    res.json({ blocked: false });
+  } catch (e) {
+    console.error("unblock error:", e);
+    res.status(500).json({ message: "Couldn't unblock this account." });
+  }
+};
+
+export const listBlocked = async (req, res) => {
+  try {
+    const ids = await blockedByMe(req.user.userId);
+    const users = ids.length
+      ? await User.find({ _id: { $in: ids } }).select("username storeName profilePicture").lean()
+      : [];
+    res.json({
+      users: users.map((u) => ({
+        _id: String(u._id),
+        username: u.storeName || u.username || "SmileBaba user",
+        profilePicture: u.profilePicture || null,
+      })),
+    });
+  } catch (e) {
+    console.error("listBlocked error:", e);
+    res.status(500).json({ message: "Couldn't load blocked accounts." });
   }
 };

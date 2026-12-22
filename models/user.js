@@ -359,6 +359,29 @@ const userSchema = new Schema(
     // with an older version is rejected everywhere (see lib/authToken.js).
     tokenVersion: { type: Number, default: 0 },
 
+    // People this user has blocked (chat + listings hidden both ways)
+    blockedUsers: {
+      type: [{ type: mongoose.Schema.Types.ObjectId, ref: "User" }],
+      default: [],
+      select: false,
+    },
+
+    // ── Password reset ──────────────────────────────────────────────────────
+    // These were never declared, and `user.passwordResetToken = …` on an
+    // undeclared path is silently NOT saved by Mongoose — so every emailed
+    // reset link failed as "expired" the moment it was clicked.
+    //   passwordResetToken/Expires — one long-lived link (host invites,
+    //     "secure my account"); expiry is epoch ms (Number), as stored.
+    //   passwordResets — the last 3 "forgot password" links, so asking twice
+    //     doesn't kill the first email's link.
+    passwordResetToken: { type: String, default: undefined, select: false },
+    passwordResetExpires: { type: Number, default: undefined, select: false },
+    passwordResets: {
+      type: [{ _id: false, hash: String, expires: Number }],
+      default: undefined,
+      select: false,
+    },
+
     // ── Sign-in protection (lib/accountSecurity.js) ──────────────────────────
     // Per-account wrong-password counter + lock, and the devices this
     // account has signed in from (for "new sign-in" emails). Never sent to
@@ -404,6 +427,7 @@ userSchema.index({ role: 1 });
 userSchema.index({ country: 1 });
 userSchema.index({ storeSlug: 1 }, { sparse: true });
 userSchema.index({ createdAt: -1 });
+userSchema.index({ blockedUsers: 1 });
 
 // ── Export ─────────────────────────────────────────────────────────────────
 export default mongoose.models.User ?? mongoose.model("User", userSchema);

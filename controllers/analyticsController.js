@@ -1,18 +1,12 @@
 // controllers/analyticsController.js
 // Handles page view tracking from the frontend and live stats for admin.
 
+import { resolveClientIP } from "../lib/resolveIp.js";
 import { safeRedis } from "../lib/redis.js";
 import Analytics from "../models/analytics.js";
 import { onlineUsers } from "../lib/socketHandler.js";
 
 // Inline IP resolver — avoids missing-file dependency on resolveIp.js
-function resolveClientIP(req) {
-  const cf = req.headers["cf-connecting-ip"];
-  if (cf) return cf.trim();
-  const xff = req.headers["x-forwarded-for"];
-  if (xff) return xff.split(",")[0].trim();
-  return req.socket?.remoteAddress ?? "";
-}
 
 // Expose online users count directly from the socketHandler map
 function getOnlineUsers() {

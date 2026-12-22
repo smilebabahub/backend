@@ -22,6 +22,13 @@ const notificationSchema = new mongoose.Schema(
         "ad_approved",
         "ad_rejected",
         "ad_flagged",
+        // Added: notify() rows with other types were rejected by this enum
+        // (so callers borrowed "boost_approved"). Real types from now on.
+        "promotion",
+        "order",
+        "booking",
+        "global_order",
+        "system",
       ],
       required: true,
     },

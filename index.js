@@ -19,6 +19,7 @@ import fs from "fs";
 import connectDB from "./config/db.js";
 import { verifyMailer } from "./lib/mailer.js";
 import { stripMongoOperators } from "./lib/sanitize.js";
+import { resolveClientIP, ipDiagnostics } from "./lib/resolveIp.js";
 import { flutterwaveWebhook } from "./routes/flutterwaveWebhook.js";
 import authRoute from "./routes/authRoute.js";
 import adRoute from "./routes/adRoute.js";
@@ -53,6 +54,7 @@ import { startAccountDeletionCron } from "./cron/accountDeletion.js";
 import { startBookingExpiryCron } from "./cron/bookingExpiry.js";
 import { startCampaignRunner } from "./lib/campaignRunner.js";
 import aliexpressRoute from "./routes/aliexpressRoute.js";
+import globalOrderRoute from "./routes/globalOrderRoute.js";
 import { unsubscribe as emailUnsubscribe } from "./controllers/campaignController.js";
 import onboardingRoutes from "./routes/vendorOnboardingRoute.js";
 import { createAdapter } from "@socket.io/redis-adapter";
@@ -232,31 +234,10 @@ app.use(
 app.use("/uploads", express.static("uploads"));
 
 // ── Proxy trust ───────────────────────────────────────────────────────────────
-// Stack: User → Cloudflare (1 hop) → Render load balancer (1 hop) → app
-app.set("trust proxy", 2);
-
-// ── Real IP helper (inlined — no separate file needed) ───────────────────────
-function resolveClientIP(req) {
-  const cf = req.headers["cf-connecting-ip"];
-  if (cf && isPublicIP(cf)) return cf.trim();
-  const xri = req.headers["x-real-ip"];
-  if (xri && isPublicIP(xri)) return xri.trim();
-  const xff = req.headers["x-forwarded-for"];
-  if (xff) {
-    const first = xff.split(",")[0]?.trim();
-    if (first && isPublicIP(first)) return first;
-  }
-  return req.socket?.remoteAddress ?? "";
-}
-
-function isPublicIP(ip) {
-  if (!ip) return false;
-  if (ip === "::1" || ip === "127.0.0.1") return false;
-  if (/^10\./.test(ip)) return false;
-  if (/^192\.168\./.test(ip)) return false;
-  if (/^172\.(1[6-9]|2\d|3[01])\./.test(ip)) return false;
-  return true;
-}
+// Stack: User → Cloudflare (1 hop) → Render load balancer (1 hop) → app.
+// Only these hops are trusted when Express reads X-Forwarded-For, so req.ip
+// can't be faked by a visitor. Visitor IPs come from lib/resolveIp.js only.
+app.set("trust proxy", Number(process.env.TRUST_PROXY_HOPS) || 2);
 
 // ── Rate limiting ─────────────────────────────────────────────────────────────
 import { ipKeyGenerator } from "express-rate-limit";
@@ -353,6 +334,7 @@ app.post("/smilebaba/payments/flutterwave/webhook", flutterwaveWebhook);
 app.use("/smilebaba/auth", authRoute);
 app.use("/smilebaba/ads", adRoute);
 app.use("/smilebaba/aliexpress", aliexpressRoute); // affiliate catalogue (keys stay server-side)
+app.use("/smilebaba/global", globalOrderRoute); // SmileBaba Global checkout (pay on SmileBaba)
 app.use("/smilebaba/products", productRoute);
 app.use("/smilebaba/payments", paymentRoute);
 app.use("/smilebaba/payments/boost", adBoostPaymentRoutes);

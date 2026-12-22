@@ -11,7 +11,8 @@ import User from "../models/user.js";
 import Purchase from "../models/purchaseModel.js";
 import ReferralVisit from "../models/referralVisitModel.js";
 import { normalizePhone } from "../lib/phone.js";
-import { resolveClientIP } from "../lib/resolveIP.js";
+import { resolveClientIP } from "../lib/resolveIp.js";
+import { fetchMidRate } from "../lib/fxRates.js";
 import {
   findActiveMarketer,
   referralLink,
@@ -64,6 +65,7 @@ export const registerMarketer = async (req, res) => {
       name,
       email,
       phone,
+      country: String(phone).replace(/\D/g, "").startsWith("234") ? "Nigeria" : "Ghana",
       password: hashed,
     });
 
@@ -195,12 +197,41 @@ export const getMarketerDashboard = async (req, res) => {
     const lastWeekGHS = sum("GHS", (c) => inRange(c, twoWeeksAgo, weekAgo));
     const monthReferrals = await User.countDocuments({ ...referredFilter, createdAt: { $gte: monthStart } });
 
+    // ── One currency per marketer: their own country's ─────────────────
+    // A Ghana marketer sees cedis, a Nigeria marketer naira. Commission
+    // earned in the other currency (a Ghanaian referring a Lagos vendor) is
+    // converted at today's mid-market rate so totals stay in one money.
+    const currency = marketerCurrency(marketer);
+    const other = currency === "GHS" ? "NGN" : "GHS";
+    let fx = null;
+    try {
+      fx = await fetchMidRate(other, currency);
+    } catch {
+      fx = null;
+    }
+    const inMine = (pred) => {
+      const own = sum(currency, pred);
+      const foreign = sum(other, pred);
+      return Math.round((own + (fx ? foreign * fx : 0)) * 100) / 100;
+    };
+    const thisWeek = inMine((c) => inRange(c, weekAgo));
+    const lastWeek = inMine((c) => inRange(c, twoWeeksAgo, weekAgo));
+
     const stats = {
+      currency,
+      symbol: currency === "NGN" ? "₦" : "₵",
+      // Single-currency figures — screens should use these
+      monthEarnings: inMine((c) => inRange(c, monthStart)),
+      thisWeek,
+      totalEarnings: inMine(() => true),
+      pendingPayout: inMine((c) => !c.paidOut),
+      // True when some foreign-currency commission couldn't be converted
+      fxUnavailable: !fx && sum(other, () => true) > 0,
       monthReferrals,
       monthEarningsGHS: sum("GHS", (c) => inRange(c, monthStart)),
       monthEarningsNGN: sum("NGN", (c) => inRange(c, monthStart)),
       thisWeekGHS,
-      weekChange: lastWeekGHS > 0 ? Math.round(((thisWeekGHS - lastWeekGHS) / lastWeekGHS) * 100) : 0,
+      weekChange: lastWeek > 0 ? Math.round(((thisWeek - lastWeek) / lastWeek) * 100) : 0,
       linkVisits30d: visits30,
       linkVisits: visitsAll,
       signups,
@@ -391,9 +422,19 @@ export async function findMarketerByCode(code) {
   return findActiveMarketer(code);
 }
 
+// Marketer's own currency: stored country, else their phone's country code
+export function marketerCurrency(m) {
+  const c = String(m?.country ?? "").toLowerCase();
+  if (c.startsWith("nig")) return "NGN";
+  if (c.startsWith("gha")) return "GHS";
+  return String(m?.phone ?? "").replace(/\D/g, "").startsWith("234") ? "NGN" : "GHS";
+}
+
 // ── Serializer ────────────────────────────────────────────────────────────
 function serializeMarketer(m) {
   return {
+    currency: marketerCurrency(m),
+    country: marketerCurrency(m) === "NGN" ? "Nigeria" : "Ghana",
     _id: m._id,
     name: m.name,
     email: m.email,

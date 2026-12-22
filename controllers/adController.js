@@ -24,6 +24,7 @@ import {
   setFeedCache,
   feedCacheKey,
 } from "../lib/redis.js";
+import { hiddenFor } from "../lib/blocks.js";
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -499,7 +500,11 @@ export const getAds = async (req, res) => {
       req.query.includeStays !== "1" &&
       req.query.excludeStays !== "1";
 
-    if (isSimpleFeed) {
+    // Signed-in viewers don't see listings from people they've blocked (or
+    // who blocked them). Those feeds are personal, so they skip the cache.
+    const hiddenPosters = req.user?.userId ? await hiddenFor(req.user.userId) : [];
+
+    if (isSimpleFeed && hiddenPosters.length === 0) {
       const key = feedCacheKey({
         country: resolvedCountry,
         category,
@@ -538,6 +543,8 @@ export const getAds = async (req, res) => {
         { "moderation.status": "pending", isActive: true },
       ],
     });
+
+    if (hiddenPosters.length) andClauses.push({ postedBy: { $nin: hiddenPosters } });
 
     const baseFilter = {
       isActive: true,
@@ -750,8 +757,9 @@ export const getAds = async (req, res) => {
       },
     };
 
-    // Write to cache for simple feeds (5-minute TTL from redis.js FEED_TTL)
-    if (isSimpleFeed) {
+    // Write to cache for simple feeds (5-minute TTL from redis.js FEED_TTL).
+    // Never cache a feed filtered for one viewer's blocks.
+    if (isSimpleFeed && hiddenPosters.length === 0) {
       const key = feedCacheKey({
         country: resolvedCountry,
         category,

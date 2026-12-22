@@ -27,6 +27,9 @@ const marketerSchema = new mongoose.Schema(
   {
     // ── Identity ──────────────────────────────────────────────────────────
     name: { type: String, required: true, trim: true },
+    // Decides the one currency their dashboard shows (set from the phone's
+    // country code at sign-up; older accounts fall back to the phone)
+    country: { type: String, enum: ["Ghana", "Nigeria"], default: undefined },
     email: {
       type: String,
       required: true,

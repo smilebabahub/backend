@@ -1,5 +1,7 @@
 // routes/authRoutes.js
+import { resolveClientIP } from "../lib/resolveIp.js";
 import express from "express";
+import crypto from "crypto";
 import rateLimit from "express-rate-limit";
 import { ipKeyGenerator } from "express-rate-limit";
 import {
@@ -23,6 +25,8 @@ import {
   logoutAll,
   secureAccount,
   getSecurity,
+  createHandoff,
+  redeemHandoff,
 } from "../controllers/authController.js";
 import { authenticate } from "../middleware/authMiddleWare.js";
 import { googleLogin, facebookLogin } from "../controllers/oauthController.js";
@@ -39,13 +43,6 @@ import {
 const router = express.Router();
 
 // ── IP resolver (inlined — no separate file) ──────────────────────────────
-function resolveClientIP(req) {
-  const cf = req.headers["cf-connecting-ip"];
-  if (cf) return cf.trim();
-  const xff = req.headers["x-forwarded-for"];
-  if (xff) return xff.split(",")[0].trim();
-  return req.socket?.remoteAddress ?? "unknown";
-}
 
 // ── Tight rate limiters for sensitive auth endpoints ──────────────────────
 // Login / register: 10 attempts per 15 min per IP — prevents brute force
@@ -84,11 +81,18 @@ const resetLimiter = rateLimit({
   legacyHeaders: false,
 });
 
-// Token refresh: 60 per 15 min — legitimate apps refresh frequently
+// Token refresh: 60 per 15 min — legitimate apps refresh frequently.
+// Keyed by the session (refresh token), not the IP: web refreshes come
+// through the website's own server, so every web visitor shares one IP and
+// an IP limit would sign everyone out at once.
 const refreshLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 60,
   keyGenerator: (req) => {
+    const rt = req.body?.refreshToken ?? req.cookies?.refreshToken;
+    if (typeof rt === "string" && rt.length > 20) {
+      return "rt:" + crypto.createHash("sha256").update(rt).digest("hex").slice(0, 32);
+    }
     const ip = resolveClientIP(req) || req.ip || "127.0.0.1";
     try {
       return ipKeyGenerator(ip);
@@ -138,6 +142,9 @@ router.post("/logout", authenticate, logout);
 // Account-takeover tools: sign out every device; "wasn't me" email link
 router.post("/logout-all", authenticate, logoutAll);
 router.get("/security", authenticate, getSecurity);
+// App → website sign-in hand-off (one-time, 60 s)
+router.post("/handoff", authenticate, authLimiter, createHandoff);
+router.post("/handoff/redeem", authLimiter, redeemHandoff);
 router.post("/secure-account", resetLimiter, secureAccount);
 
 // ── OAuth ─────────────────────────────────────────────────────────────────

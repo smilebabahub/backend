@@ -18,7 +18,7 @@ export const STATUSES = [
   "refunded",
 ];
 export const CHANNELS = ["tv", "radio", "social", "web"];
-export const CURRENCIES = ["GHS", "NGN"];
+export const CURRENCIES = ["USD", "GHS", "NGN"];
 export const COUNTRIES = ["Ghana", "Nigeria"];
 
 const promotionSchema = new mongoose.Schema(
@@ -66,7 +66,11 @@ const promotionSchema = new mongoose.Schema(
     // ── Package chosen (snapshot at submit time) ─────────────────────
     tier: { type: String, enum: TIERS, required: true, index: true },
     amount: { type: Number, required: true, min: 0 },
-    currency: { type: String, enum: CURRENCIES, default: "GHS" },
+    currency: { type: String, enum: CURRENCIES, default: "USD" },
+    // List price in dollars (what the advertiser was shown). `amount` +
+    // `currency` become what's actually charged once they press Pay.
+    priceUsd: { type: Number, min: 0 },
+    fxRate: { type: Number }, // USD → charged currency, at pay time
     country: { type: String, enum: COUNTRIES, required: true, index: true },
     days: { type: Number, required: true, min: 1 },
     channels: [{ type: String, enum: CHANNELS }],

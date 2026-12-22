@@ -16,6 +16,7 @@
 //   smilebaba-order-…       → orders
 //   smileboost-…            → ad boosts
 //   promo_…                 → promotions
+//   smilebaba-global-…      → SmileBaba Global (AliExpress) orders
 //   smilebaba-gh|ng|intl-…  → subscriptions
 //
 // Each handler still checks the verif-hash signature and re-verifies the
@@ -28,6 +29,7 @@ import { orderPaymentWebhook } from "../controllers/orderController.js";
 import { boostPaymentWebhook } from "../controllers/adBoostPaymentController.js";
 import { paymentWebhook } from "../controllers/paymentController.js";
 import { promotionWebhook } from "./promotionRoutes.js";
+import { globalOrderWebhook } from "../controllers/globalOrderController.js";
 
 export async function flutterwaveWebhook(req, res) {
   let payload;
@@ -51,6 +53,7 @@ export async function flutterwaveWebhook(req, res) {
   if (ref.startsWith("smilebaba-order-")) return orderPaymentWebhook(req, res);
   if (ref.startsWith("smileboost-")) return boostPaymentWebhook(req, res);
   if (ref.startsWith("promo_")) return promotionWebhook(req, res);
+  if (ref.startsWith("smilebaba-global-")) return globalOrderWebhook(req, res);
   if (/^smilebaba-(gh|ng|intl)-/i.test(ref)) return paymentWebhook(req, res);
 
   // Transfers (vendor payouts), refunds, unknown refs: acknowledge so

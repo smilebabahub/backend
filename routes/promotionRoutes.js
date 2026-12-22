@@ -16,6 +16,8 @@ import {
 } from "../services/promotionStats.js";
 import { sendPromotionSubmittedEmail } from "../services/email.js";
 import { readAccessToken, verifyAccessToken } from "../lib/authToken.js";
+import { fetchMidRate } from "../lib/fxRates.js";
+import { resolveClientIP } from "../lib/resolveIp.js";
 import {
   initializeGatewayPayment,
   verifyGatewayPayment,
@@ -30,9 +32,17 @@ const router = express.Router();
 // ═══════════════════════════════════════════════════════════════════════
 router.get("/pricing", async (req, res) => {
   try {
-    const currency =
-      req.query.currency || (req.query.country === "Nigeria" ? "NGN" : "GHS");
-    res.json({ tiers: tiersFor(currency), currency });
+    // Dollars for everyone. `local` is a rough guide only (today's rate)
+    const local = req.query.country === "Nigeria" ? "NGN" : req.query.country === "Ghana" ? "GHS" : null;
+    let rate = null;
+    if (local) rate = await fetchMidRate("USD", local).catch(() => null);
+    res.json({
+      tiers: tiersFor().map((t) => ({
+        ...t,
+        ...(rate ? { localEstimate: { currency: local, amount: Math.ceil(t.price * rate) } } : {}),
+      })),
+      currency: "USD",
+    });
   } catch (err) {
     console.error("[promote/pricing]", err);
     res.status(500).json({ message: "Something went wrong. Please try again." });
@@ -246,13 +256,14 @@ router.post("/submit", authenticate, async (req, res) => {
 
       tier,
       amount: t.amount,
-      currency: t.currency,
+      currency: "USD",
+      priceUsd: t.amount,
       country,
       days: t.days,
       channels: t.channels,
 
       status: "submitted",
-      submittedIp: req.ip,
+      submittedIp: resolveClientIP(req),
     });
 
     // ─── Send confirmation email (non-blocking) ──────────────────────
@@ -310,12 +321,42 @@ router.post("/:id/pay", authenticate, async (req, res) => {
       { runValidators: false },
     );
 
+    // Charge in the advertiser's own money (mobile money works) at today's
+    // rate, or in dollars by card if they choose. Re-priced on every press
+    // of Pay, so a stale rate is never reused.
+    const priceUsd = promo.priceUsd ?? (promo.currency === "USD" ? promo.amount : null);
+    let chargeAmount = promo.amount;
+    let chargeCurrency = promo.currency;
+    let fxRate = null;
+    if (priceUsd != null) {
+      const wantsUsd = String(req.body?.payIn ?? "").toUpperCase() === "USD";
+      const local = promo.country === "Nigeria" ? "NGN" : "GHS";
+      if (wantsUsd) {
+        chargeAmount = priceUsd;
+        chargeCurrency = "USD";
+      } else {
+        fxRate = await fetchMidRate("USD", local).catch(() => null);
+        if (!fxRate) {
+          return res.status(503).json({ message: "Couldn't get today's exchange rate. Try again, or pay in USD by card." });
+        }
+        chargeAmount = Math.ceil(priceUsd * fxRate);
+        chargeCurrency = local;
+      }
+    }
+    await Promotion.findByIdAndUpdate(
+      promo._id,
+      { $set: { amount: chargeAmount, currency: chargeCurrency, priceUsd: priceUsd ?? undefined, fxRate } },
+      { runValidators: false },
+    );
+    promo.amount = chargeAmount;
+    promo.currency = chargeCurrency;
+
     const payload = {
       tx_ref: txRef,
-      amount: promo.amount,
-      currency: promo.currency,
+      amount: chargeAmount,
+      currency: chargeCurrency,
       redirect_url: `${frontendUrl}/promote/success?ref=${txRef}`,
-      payment_options: "card,mobilemoneyghana,mobilemoney,banktransfer",
+      payment_options: chargeCurrency === "USD" ? "card" : "card,mobilemoneyghana,mobilemoney,banktransfer",
       customer: {
         email: promo.contactEmail || req.user.email,
         phonenumber: promo.contactPhone || req.user.phone,
@@ -335,7 +376,7 @@ router.post("/:id/pay", authenticate, async (req, res) => {
     let paymentLink;
     try {
       ({ paymentLink } = await initializeGatewayPayment({
-        countryCode: getCountryCode(promo.currency),
+        countryCode: getCountryCode(chargeCurrency, promo.country),
         payload,
       }));
     } catch (e) {
@@ -343,7 +384,7 @@ router.post("/:id/pay", authenticate, async (req, res) => {
       return res.status(502).json({ message: "Could not start payment. Please try again." });
     }
 
-    res.json({ status: "redirect", checkoutUrl: paymentLink, paymentLink, txRef });
+    res.json({ status: "redirect", checkoutUrl: paymentLink, paymentLink, txRef, amount: chargeAmount, currency: chargeCurrency, priceUsd });
   } catch (err) {
     console.error("[promote/:id/pay]", err);
     res.status(500).json({ message: "Could not start payment. Please try again." });
@@ -374,7 +415,7 @@ router.post("/verify", async (req, res) => {
     let payment;
     try {
       payment = await verifyGatewayPayment({
-        countryCode: getCountryCode(promo.currency),
+        countryCode: getCountryCode(promo.currency, promo.country),
         transactionId: verifyId,
       });
     } catch (e) {
@@ -440,7 +481,7 @@ export async function promotionWebhook(req, res) {
       if (promo && !["paid", "live"].includes(promo.status)) {
         // Re-check with Flutterwave: amount, currency and reference
         const payment = await verifyGatewayPayment({
-          countryCode: getCountryCode(promo.currency),
+          countryCode: getCountryCode(promo.currency, promo.country),
           transactionId: event.data.id,
         });
         const match = paymentMatches(payment, {

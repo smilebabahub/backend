@@ -20,6 +20,7 @@
 //     Plan listing limits don't apply to admin-created stays.
 //   · Every action is written to the admin audit log.
 
+import { resolveClientIP } from "../lib/resolveIp.js";
 import crypto from "crypto";
 import bcrypt from "bcryptjs";
 import mongoose from "mongoose";
@@ -48,7 +49,7 @@ async function audit(req, action, target, reason, meta = {}) {
     targetEmail: target.email ?? "",
     reason,
     meta,
-    ip: String(req.headers["cf-connecting-ip"] ?? req.ip ?? "").slice(0, 64),
+    ip: String(resolveClientIP(req) ?? "").slice(0, 64),
   }).catch((e) => console.error("[hosts] audit:", e.message));
 }
 

@@ -25,7 +25,7 @@ import authMiddleware, { optionalAuthenticate } from "../middleware/authMiddleWa
 const router = express.Router();
 
 // ── Public routes ──────────────────────────────────────────────────────────
-router.get("/", getAds); // GET /ads
+router.get("/", optionalAuthenticate, getAds); // GET /ads (signed-in: hides blocked users)
 router.get("/suggestions", getSearchSuggestions); // GET /ads/suggestions?q=
 router.get("/slug/:slug", optionalAuthenticate, getAdBySlug); // GET /ads/slug/:slug
 router.post("/:id/callback", requestCallback);
