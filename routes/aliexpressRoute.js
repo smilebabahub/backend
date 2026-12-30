@@ -16,11 +16,12 @@ import express from "express";
 import crypto from "crypto";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import optionalAuth from "../middleware/optionalAuth.js";
-import { resolveClientIP } from "../lib/resolveIP.js";
+import { resolveClientIP } from "../lib/resolveIp.js";
 import AffiliateClick from "../models/affiliateClickModel.js";
 import {
   aliexpressEnabled,
   searchProducts,
+  GLOBAL_SEGMENTS,
   getProduct,
   getTrackedLink,
 } from "../lib/aliexpress.js";
@@ -74,6 +75,12 @@ router.get("/status", (req, res) => {
   res.json({ enabled: aliexpressEnabled() });
 });
 
+// Shopping sections (tabs) — same list for the app and the website
+router.get("/segments", (req, res) => {
+  res.set("Cache-Control", "public, max-age=3600");
+  res.json({ segments: GLOBAL_SEGMENTS.map(({ id, label, emoji }) => ({ id, label, emoji })) });
+});
+
 router.get("/products", browseLimiter, async (req, res) => {
   if (!aliexpressEnabled()) return disabled(res);
   const q = typeof req.query.q === "string" ? req.query.q : "";
@@ -84,6 +91,7 @@ router.get("/products", browseLimiter, async (req, res) => {
       page: req.query.page,
       sort: typeof req.query.sort === "string" ? req.query.sort : "popular",
       country: pickCountry(req),
+      segment: typeof req.query.segment === "string" ? req.query.segment.slice(0, 20) : "all",
     });
     res.set("Cache-Control", "public, max-age=300");
     res.json({ enabled: true, ...out });

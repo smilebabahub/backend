@@ -107,7 +107,7 @@ export const recordTransfer = async (req, res) => {
 
     Notification.create({
       user: req.user.userId,
-      type: "boost_approved", // swap when a money type exists
+      type: "transfer",
       title: "Transfer sent",
       message: `${fmt(transfer.receiveAmount, transfer.receiveCurrency)} sent to ${transfer.recipientName ?? "your recipient"}.`,
       actionUrl: `/money/${transfer._id}`,

@@ -25,6 +25,7 @@ const notificationSchema = new mongoose.Schema(
         // Added: notify() rows with other types were rejected by this enum
         // (so callers borrowed "boost_approved"). Real types from now on.
         "promotion",
+        "transfer",
         "order",
         "booking",
         "global_order",
