@@ -16,7 +16,7 @@ import express from "express";
 import crypto from "crypto";
 import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import optionalAuth from "../middleware/optionalAuth.js";
-import { resolveClientIP } from "../lib/resolveIp.js";
+import { resolveClientIP } from "../lib/resolveIP.js";
 import AffiliateClick from "../models/affiliateClickModel.js";
 import {
   aliexpressEnabled,
