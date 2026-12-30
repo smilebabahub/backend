@@ -166,6 +166,7 @@ const ALLOWED_ORIGINS_EXACT = [
   ...extraOrigins,
   "https://smilebabahub.com",
   "https://www.smilebabahub.com",
+  "https://smilebabahub.onrender.com/",
   "https://smilebabahub.vercel.app", // Vercel production
   process.env.NEXT_PUBLIC_APP_URL, // from env (e.g. custom domain)
   process.env.FRONTEND_URL, // extra override if needed
